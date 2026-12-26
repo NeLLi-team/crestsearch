@@ -94,7 +94,7 @@ int coverage_limit(double evalue) {
 // so the profile keeps its pseudocounts and does not drift towards the family it recruited.
 double data_weight(double neff) {
     const double raw = std::max(0.0, neff - 1.0);
-    return raw <= kLinearAlpha ? raw : kLinearAlpha + 2.0 * std::log1p(raw - kLinearAlpha);
+    return raw <= kLinearAlpha ? raw : kLinearAlpha + 3.0 * std::log1p(raw - kLinearAlpha);
 }
 
 // Confident, unbiased, mutually diverse alignments in deterministic best-first order. A hit is
@@ -285,7 +285,8 @@ using detail::fast_logf_impl;
 // Profile-profile score.
 constexpr double kPpGapped = B62_LAMBDA_GAPPED / B62_LAMBDA_UNGAPPED;
 constexpr double kPpK = 0.041;
-constexpr size_t kPpTop = 200;           // rescored hits per query
+constexpr size_t kPpTopSame = 250;       // rescored hits per query, all-vs-all
+constexpr size_t kPpTopOther = 300;      // rescored hits per query against a separate database
 constexpr float kPpMinNeff = 1.05f;      // a profile with a column above this is enriched
 constexpr double kPpBaseWeight = 0.35;   // weight of the profile-profile score at low richness
 constexpr double kPpRichWeight = 0.55;   // additional weight when both profiles are rich
@@ -299,12 +300,12 @@ constexpr double kBoxBiasFree = 0.15;    // nats per column of box bias attribut
 constexpr double kMutualBonus = 0.12;    // share of the weaker direction added to the stronger
 constexpr double kReverseBits = 20.0;    // a one-way hit this strong is added to the other query
 constexpr double kReverseFactor = 0.95;
-constexpr double kEdgeEvalue = 5e-3;     // confident edges of the graph
+constexpr double kEdgeEvalue = 2e-2;     // confident edges of the graph
 constexpr double kStartEvalue = 1.0;     // direct hits that start the propagation
-constexpr size_t kMaxEdges = 45;         // edges per node
-constexpr size_t kMaxActive = 120;       // nodes that propagate per hop
-constexpr int kHops = 2;
-constexpr double kHopDecay = 0.60;
+constexpr size_t kMaxEdges = 60;         // edges per node
+constexpr size_t kMaxActive = 160;       // nodes that propagate per hop
+constexpr int kHops = 3;
+constexpr double kHopDecay = 0.70;
 constexpr double kMinDiffusion = 0.005;
 constexpr double kInsertBits = 24.0;     // propagated score needed to add a new hit
 
@@ -471,6 +472,12 @@ double search_space(const QueryProfile& prof, const DbStats& stats) {
     return std::max(1.0, double(prof.eff_len)) * std::max(1.0, double(stats.total_res));
 }
 
+// Bits charged to a target for its length relative to the database mean, as in score_chunk_candidates.
+double length_bits(int len, const DbStats& stats) {
+    const double mean = std::max(1.0, double(stats.total_res) / std::max(1.0, double(stats.n_seqs)));
+    return std::log2(std::max(1.0, double(len)) / mean);
+}
+
 double bits_to_evalue(double space, double bits) {
     return std::clamp(space * std::exp(-LN2 * bits), 1e-300, 1e6);
 }
@@ -498,7 +505,8 @@ struct HitRef {
 };
 
 // Both directions of a pair describe the same alignment. The stronger score wins, with a bonus
-// when the other direction confirms it. A clear hit found in one direction only is copied.
+// when the other direction confirms it. A clear hit found in one direction only is copied. The
+// reverse score was charged for the length of this query, so it is first charged for the target.
 std::vector<Node> symmetrize_hits(const std::vector<QueryProfile>& profiles, const std::vector<int>& mapping,
                                   const DbStats& stats, int threads, std::vector<std::vector<Hit>>& all_hits) {
     const size_t n = all_hits.size();
@@ -538,19 +546,21 @@ std::vector<Node> symmetrize_hits(const std::vector<QueryProfile>& profiles, con
         }
         for (const HitRef& in : incoming[u]) {
             const Hit& back = all_hits[static_cast<size_t>(in.node)][in.rank];
+            const double reverse = std::max(0.0, back.bitscore + length_bits(profiles[u].len, stats) -
+                                                     length_bits(profiles[static_cast<size_t>(in.node)].len, stats));
             const int k = rank_of[static_cast<size_t>(in.node)];
             if (k >= 0) {
                 const double forward = hits[static_cast<size_t>(k)].bitscore;
                 new_bits[u][static_cast<size_t>(k)] =
-                    std::max(forward, back.bitscore) + kMutualBonus * std::min(forward, back.bitscore);
+                    std::max(forward, reverse) + kMutualBonus * std::min(forward, reverse);
                 continue;
             }
             const Node& node = nodes[static_cast<size_t>(in.node)];
-            if (back.bitscore < kReverseBits || node.name.empty()) continue;
+            if (reverse < kReverseBits || node.name.empty()) continue;
             Hit h = back;
             h.t_global_id = node.global_id;
             h.target_name = node.name;
-            h.bitscore = kReverseFactor * back.bitscore;
+            h.bitscore = kReverseFactor * reverse;
             std::swap(h.q_beg, h.t_beg);
             std::swap(h.q_end, h.t_end);
             added[u].push_back(std::move(h));
@@ -579,7 +589,7 @@ struct Edge {
     int u_beg = 0, u_end = 0, v_beg = 0, v_end = 0;  // aligned intervals on both nodes
 };
 
-double edge_affinity(double bits) { return 1.0 / (1.0 + std::exp(-(bits - 34.0) / 4.5)); }
+double edge_affinity(double bits) { return 1.0 / (1.0 + std::exp(-(bits - 32.0) / 4.5)); }
 
 // Ranking by diffusion over the hit graph (Weston et al. 2004): a protein scores when confident
 // neighbors of the query's hits point to it. A path continues through a protein only where the
@@ -669,7 +679,7 @@ void diffuse_hits(const std::vector<QueryProfile>& profiles, const std::vector<i
 
         const double space = search_space(profiles[q], stats);
         const auto propagated_bits = [](double inflow) {
-            return inflow > kMinDiffusion ? 22.0 + 18.0 * std::log1p(20.0 * inflow) : 0.0;
+            return inflow > kMinDiffusion ? 20.0 + 20.0 * std::log1p(25.0 * inflow) : 0.0;
         };
         for (Hit& h : hits) {
             const int v = mapping[h.t_global_id];
@@ -712,6 +722,7 @@ void rescore_profile_profile(const std::vector<QueryProfile>& q_profiles,
                              int threads,
                              std::vector<std::vector<Hit>>& all_hits) {
     const bool same_set = &q_profiles == &t_profiles;
+    const size_t top = same_set ? kPpTopSame : kPpTopOther;
     const std::vector<CoemitProf> q_packed = pack_profiles(q_profiles, threads);
     const std::vector<CoemitProf> t_own = same_set ? std::vector<CoemitProf>{} : pack_profiles(t_profiles, threads);
     const std::vector<CoemitProf>& t_packed = same_set ? q_packed : t_own;
@@ -723,7 +734,7 @@ void rescore_profile_profile(const std::vector<QueryProfile>& q_profiles,
     for (size_t q = 0; q < all_hits.size(); ++q) {
         const QueryProfile& P = q_profiles[q];
         const double space = search_space(P, db_stats);
-        for (size_t k = 0; k < std::min(all_hits[q].size(), kPpTop); ++k) {
+        for (size_t k = 0; k < std::min(all_hits[q].size(), top); ++k) {
             Hit& h = all_hits[q][k];
             const int ti = global_to_tprof[h.t_global_id];
             if (ti < 0) continue;
@@ -733,7 +744,8 @@ void rescore_profile_profile(const std::vector<QueryProfile>& q_profiles,
             const PpAlignment aln = align_profiles(P, q_packed[q], T, TP, ws);
             if (aln.score <= 0.0) continue;
 
-            const double pp_bits = std::max(0.0, (kPpGapped * aln.score - std::log(kPpK)) / LN2);
+            const double pp_bits = std::max(0.0, std::max(0.0, (kPpGapped * aln.score - std::log(kPpK)) / LN2) -
+                                                     length_bits(T.len, db_stats));
             const double w_q = std::min(1.0, (mean_neff(P, aln.q_beg, aln.q_end) - 1.0) / kPpRichNeff);
             const double w_t = std::min(1.0, (mean_neff(T, aln.t_beg, aln.t_end) - 1.0) / kPpRichNeff);
             const double w_pp = kPpBaseWeight +

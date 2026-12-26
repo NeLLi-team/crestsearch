@@ -4,7 +4,6 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
-#include <numeric>
 #include <omp.h>
 #include <stdexcept>
 #include <string_view>
@@ -13,12 +12,10 @@
 #include <utility>
 
 namespace crestsearch {
-namespace detail {
-void spaced_words(const uint8_t*, int, std::vector<uint32_t>&);
-}
 namespace {
 
 constexpr size_t max_alignments = 2500;
+constexpr size_t kGlobalFwdCap = 1000;
 using Hits = std::vector<std::vector<Hit>>;
 using Alignments = std::vector<std::vector<ProfileAlign>>;
 
@@ -109,72 +106,86 @@ QuerySeq db_query(const TargetChunk& db, uint32_t t) {
     return q;
 }
 
-uint32_t splitmix32(uint32_t x) {
-    x += 0x9e3779b9u;
-    x = (x ^ (x >> 16)) * 0x21f0aaadu;
-    x = (x ^ (x >> 15)) * 0x735a2d97u;
-    return x ^ (x >> 15);
+void append_sequence(TargetChunk& chunk, const std::string& name, const std::vector<uint8_t>& seq) {
+    if (!chunk.count) chunk.offsets.push_back(0);
+    chunk.names.push_back(name);
+    chunk.seq_data.insert(chunk.seq_data.end(), seq.begin(), seq.end());
+    chunk.offsets.push_back(chunk.seq_data.size());
+    ++chunk.count;
 }
 
-// Each selected center owns ranges of shorter members in the flat word buckets.
-struct DbBuckets {
-    std::vector<uint32_t> members;
-    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> ranges;
+struct SavedHit {
+    Hit hit;
+    std::vector<uint8_t> seq;
 };
 
-DbBuckets sketch_buckets(const TargetChunk& db, int threads) {
-    constexpr uint32_t codes = 537824;
-    constexpr size_t keep = 48;
-    std::vector<std::vector<uint32_t>> sketches(db.count);
-    #pragma omp parallel num_threads(threads)
-    {
-        std::vector<uint32_t> seen(codes, UINT32_MAX), words;
-        std::vector<uint64_t> keys;
-        #pragma omp for schedule(dynamic, 64)
-        for (uint32_t t = 0; t < db.count; ++t) {
-            if (db.seq_len(t) < 7) continue;
-            detail::spaced_words(db.seq_ptr(t), db.seq_len(t), words);
-            keys.clear();
-            for (auto code : words) {
-                if (seen[code] == t) continue;
-                seen[code] = t;
-                keys.push_back((uint64_t(splitmix32(code)) << 32) | code);
-            }
-            if (keys.size() > keep) {
-                std::nth_element(keys.begin(), keys.begin() + keep, keys.end());
-                keys.resize(keep);
-            }
-            auto& sketch = sketches[t];
-            sketch.reserve(keys.size());
-            for (auto key : keys) sketch.push_back(uint32_t(key));
+// Chunks have disjoint, increasing IDs. After merge_top, surviving old hits
+// are still a prefix of the old cache, interleaved with new hits.
+void save_top_hits(const std::vector<Hit>& hits, const TargetChunk& chunk,
+                   std::vector<SavedHit>& saved) {
+    const size_t n = std::min(kGlobalFwdCap, hits.size());
+    if (!n || (n == saved.size() && hits[n - 1].t_global_id == saved.back().hit.t_global_id)) return;
+    std::vector<SavedHit> next;
+    next.reserve(n);
+    auto old = saved.begin();
+    for (size_t k = 0; k < n; ++k) {
+        const auto& h = hits[k];
+        if (h.t_global_id < chunk.start_global_id) {
+            next.push_back(std::move(*old++));
+        } else {
+            uint32_t t = h.t_global_id - chunk.start_global_id;
+            auto seq = chunk.seq_ptr(t);
+            next.push_back({h, {seq, seq + chunk.seq_len(t)}});
         }
     }
-    std::vector<uint32_t> offsets(codes + 1);
-    for (const auto& sketch : sketches)
-        for (auto code : sketch) ++offsets[code + 1];
-    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
-    DbBuckets buckets;
-    buckets.members.resize(offsets.back());
-    buckets.ranges.resize(db.count);
-    auto cursor = offsets;
-    for (uint32_t t = 0; t < db.count; ++t)
-        for (auto code : sketches[t]) buckets.members[cursor[code]++] = t;
+    saved.swap(next);
+}
 
-    auto longer = [&](uint32_t a, uint32_t b) {
-        int la = db.seq_len(a), lb = db.seq_len(b);
-        return la != lb ? la > lb : a < b;
+// A small call to the scorer gets at least 220 Forward evaluations, but
+// one 1000-pair call would only rescore the best third. Both the global
+// shortlist and targeted reverse pairs need Forward on every candidate.
+std::vector<Hit> score_forward_pairs(const QueryProfile& profile, const QuerySeq& query,
+                                     const TargetChunk& chunk, const std::vector<Candidate>& cands,
+                                     DbStats stats, double e_inc, double e_rep) {
+    constexpr size_t limit = 220;
+    auto score = [&](const std::vector<Candidate>& batch) {
+        std::vector<Hit> hits;
+        std::vector<ProfileAlign> ignored;
+        score_chunk_candidates(profile, query, chunk, batch, stats, true, false, e_inc, e_rep,
+                               hits, ignored);
+        return hits;
     };
-    for (uint32_t code = 0; code < codes; ++code) {
-        uint32_t first = offsets[code], end = offsets[code + 1], size = end - first;
-        if (size < 2 || size > 160) continue;
-        const uint32_t n_centers = size > 2 && size <= 16 ? 2 : 1;
-        for (uint32_t i = first; i < first + n_centers; ++i) {
-            auto begin = buckets.members.begin() + i;
-            std::iter_swap(begin, std::min_element(begin, buckets.members.begin() + end, longer));
-            buckets.ranges[*begin].emplace_back(i + 1, end);
-        }
+    if (cands.size() <= limit) return score(cands);
+    std::vector<Hit> result;
+    result.reserve(cands.size());
+    std::vector<Candidate> batch;
+    for (size_t i = 0; i < cands.size(); i += limit) {
+        batch.assign(cands.begin() + i, cands.begin() + std::min(i + limit, cands.size()));
+        auto part = score(batch);
+        for (auto& h : part) result.push_back(std::move(h));
     }
-    return buckets;
+    return result;
+}
+
+void rescore_global_top(const QueryProfile& profile, const QuerySeq& query,
+                        const std::vector<SavedHit>& saved, DbStats stats,
+                        double e_inc, double e_rep, std::vector<Hit>& hits) {
+    if (saved.empty()) return;
+    TargetChunk top_chunk;
+    std::vector<Candidate> top_cands;
+    for (const auto& s : saved) {
+        top_cands.push_back({query.id, top_chunk.count});
+        append_sequence(top_chunk, s.hit.target_name, s.seq);
+    }
+    auto rescored = score_forward_pairs(profile, query, top_chunk, top_cands, stats, e_inc, e_rep);
+    // Replace the entire prefix, including hits that fall below the report
+    // threshold. The untouched tail is disjoint from every saved global ID.
+    hits.erase(hits.begin(), hits.begin() + saved.size());
+    for (auto& h : rescored) {
+        h.t_global_id = saved[h.t_global_id].hit.t_global_id;
+        hits.push_back(std::move(h));
+    }
+    std::sort(hits.begin(), hits.end(), hit_order);
 }
 
 struct DbEdge {
@@ -184,227 +195,140 @@ struct DbEdge {
     uint16_t c_beg, c_end, m_beg, m_end;
 };
 
-struct DbCluster {
-    std::vector<ProfileAlign> aligns;
-    std::vector<DbEdge> members;
-};
-
-std::vector<DbCluster> verify_clusters(const TargetChunk& db, DbStats stats, int threads) {
-    constexpr size_t max_candidates = 600;
-    constexpr double cutoff = 1e-4;
-    auto buckets = sketch_buckets(db, threads);
-    std::vector<DbCluster> clusters(db.count);
-    #pragma omp parallel num_threads(threads)
-    {
-        // A member can share at most 48 distinct words with a center.
-        std::vector<uint8_t> shared(db.count);
-        std::vector<Candidate> candidates;
-        std::vector<Hit> hits;
-        #pragma omp for schedule(dynamic, 8)
-        for (uint32_t c = 0; c < db.count; ++c) {
-            if (buckets.ranges[c].empty()) continue;
-            candidates.clear();
-            for (auto [first, end] : buckets.ranges[c]) {
-                for (auto i = first; i < end; ++i) {
-                    auto m = buckets.members[i];
-                    if (!shared[m]++) candidates.push_back({c, m});
-                }
-            }
-            if (candidates.size() > max_candidates) {
-                std::nth_element(candidates.begin(), candidates.begin() + max_candidates, candidates.end(),
-                    [&](const Candidate& a, const Candidate& b) {
-                        auto x = shared[a.local_t_id], y = shared[b.local_t_id];
-                        return x != y ? x > y : a.local_t_id < b.local_t_id;
-                    });
-            }
-            for (auto& cand : candidates) shared[cand.local_t_id] = 0;
-            if (candidates.size() > max_candidates) candidates.resize(max_candidates);
-            auto seq = db_query(db, c);
-            auto& cluster = clusters[c];
-            score_chunk_candidates(init_blosum_profile(seq), seq, db, candidates, stats,
-                                   false, true, cutoff, cutoff, hits, cluster.aligns);
-            auto confident = [&](const auto& a) {
-                return a.evalue <= cutoff && a.cbs_adj <= 0.25 * a.bitscore &&
-                       db.names[a.t_global_id] != seq.name;
-            };
-            std::erase_if(cluster.aligns, [&](const ProfileAlign& a) { return !confident(a); });
-            for (const auto& h : hits) {
-                if (confident(h))
-                    cluster.members.push_back({uint32_t(h.t_global_id), float(h.bitscore), h.evalue,
-                                               h.q_beg, h.q_end, h.t_beg, h.t_end});
-            }
-        }
-    }
-    return clusters;
-}
-
-std::vector<uint32_t> select_centers(const TargetChunk& db, const std::vector<DbCluster>& clusters) {
-    std::vector<uint32_t> order;
-    for (uint32_t c = 0; c < db.count; ++c)
-        if (!clusters[c].aligns.empty()) order.push_back(c);
-    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-        auto na = clusters[a].aligns.size(), nb = clusters[b].aligns.size();
-        if (na != nb) return na > nb;
-        int la = db.seq_len(a), lb = db.seq_len(b);
-        return la != lb ? la > lb : a < b;
-    });
-    std::vector<uint8_t> absorbed(db.count);
-    std::vector<uint32_t> centers;
-    for (auto c : order) {
-        if (absorbed[c]) continue;
-        centers.push_back(c);
-        if (centers.size() == 16'000) break;
-        for (const auto& e : clusters[c].members) {
-            if (e.evalue <= 1e-6 && 5 * (e.m_end - e.m_beg + 1) >= 3 * db.seq_len(e.member))
-                absorbed[e.member] = 1;
-        }
-    }
-    return centers;
-}
-
-struct ClusterSearch {
-    std::vector<QueryProfile> profiles;
-    std::vector<int> mapping;
-    Hits hits;
-    std::vector<std::vector<uint32_t>> seeds;
-};
-
 double domain_overlap(const Hit& rev, const DbEdge& e) {
     int ov = std::min(rev.q_end, e.c_end) - std::max(rev.q_beg, e.c_beg) + 1;
     int shorter = std::min(rev.q_end - rev.q_beg + 1, e.c_end - e.c_beg + 1);
     return shorter > 0 && ov * 10 >= shorter * 4 ? double(ov) / shorter : 0.0;
 }
 
-void append_query(TargetChunk& chunk, const QuerySeq& q) {
-    if (!chunk.count) chunk.offsets.push_back(0);
-    chunk.names.push_back(q.name);
-    chunk.seq_data.insert(chunk.seq_data.end(), q.seq.begin(), q.seq.end());
-    chunk.offsets.push_back(chunk.seq_data.size());
-    ++chunk.count;
+using Neighbors = std::vector<std::vector<DbEdge>>;
+
+Neighbors profile_neighbors(const std::vector<QuerySeq>& targets, std::vector<QueryProfile>& t_profiles,
+                            const TargetChunk& db, DbStats stats, int threads) {
+    std::vector<std::vector<Candidate>> t_cands;
+    {
+        PrefilterOptions pre{threads, 0, 250, false, false};
+        QueryIndex index;
+        index.build(t_profiles, pre);
+        index.search_chunk(db, t_profiles, pre, t_cands);
+    }
+    Neighbors edges(targets.size());
+    #pragma omp parallel for num_threads(threads) schedule(dynamic)
+    for (size_t i = 0; i < targets.size(); ++i) {
+        std::vector<Hit> t_hits;
+        std::vector<ProfileAlign> t_aligns;
+        score_chunk_candidates(t_profiles[i], targets[i], db, t_cands[i], stats,
+                               false, true, 2e-3, 2e-3, t_hits, t_aligns);
+        auto usable = [&](const auto& a) {
+            return db.names[a.t_global_id] != targets[i].name && a.cbs_adj <= 0.25 * a.bitscore;
+        };
+        std::erase_if(t_aligns, [&](const auto& a) { return !usable(a); });
+        if (t_aligns.empty()) continue;
+        t_profiles[i] = build_next_profile(targets[i], t_profiles[i], t_aligns);
+        if (!t_profiles[i].has_profile) continue;
+        for (const auto& h : t_hits) {
+            if (h.evalue <= 1e-4 && usable(h))
+                edges[i].push_back({uint32_t(h.t_global_id), float(h.bitscore), h.evalue,
+                                    h.q_beg, h.q_end, h.t_beg, h.t_end});
+        }
+    }
+    return edges;
 }
 
-Hits reverse_search(const std::vector<QuerySeq>& queries, const std::vector<QuerySeq>& centers,
-                    const std::vector<QueryProfile>& profiles, DbStats stats, const SearchOptions& opts) {
-    constexpr size_t batch = 2000, keep = 40;
-    PrefilterOptions pre{opts.threads, 1, keep, true, true};
-    QueryIndex index;
-    index.build(profiles, pre);
-    TargetChunk chunk;
-    std::vector<std::vector<Candidate>> best;
-    for (size_t first = 0; first < queries.size(); first += batch) {
-        chunk = {};
-        for (size_t q = first; q < std::min(queries.size(), first + batch); ++q)
-            append_query(chunk, queries[q]);
-        if (first == 0) {
-            index.search_chunk(chunk, profiles, pre, best);
-            continue;
-        }
-        // Use original query IDs for tie-breaking across batches.
-        std::vector<std::vector<Candidate>> next;
-        index.search_chunk(chunk, profiles, pre, next);
-        for (size_t i = 0; i < centers.size(); ++i) {
-            auto& row = best[i];
-            for (auto cand : next[i]) {
-                cand.local_t_id += first;
-                row.push_back(cand);
-            }
-            std::partial_sort(row.begin(), row.begin() + keep, row.end(),
-                              [](const Candidate& a, const Candidate& b) {
-                if (a.ungapped_score != b.ungapped_score) return a.ungapped_score > b.ungapped_score;
-                return a.local_t_id < b.local_t_id;
-            });
-            row.resize(keep);
+void enrich_top_targets(const std::vector<QuerySeq>& queries, const std::vector<QueryProfile>& profiles,
+                        const TargetChunk& db, DbStats stats, const SearchOptions& opts, Hits& hits) {
+    constexpr size_t budget = 18'000;
+    std::vector<uint32_t> ids;
+    std::vector<int> mapping(db.count, -1);
+    for (size_t rank = 0; rank < 200 && ids.size() < budget; ++rank) {
+        for (const auto& row : hits) {
+            if (rank >= row.size()) continue;
+            uint32_t t = row[rank].t_global_id;
+            if (mapping[t] >= 0) continue;
+            mapping[t] = ids.size();
+            ids.push_back(t);
+            if (ids.size() == budget) break;
         }
     }
-    Hits reverse(centers.size());
-    #pragma omp parallel for num_threads(opts.threads) schedule(dynamic)
-    for (size_t i = 0; i < centers.size(); ++i) {
-        // The usual single batch scores directly. Otherwise pack the 40
-        // winners together so Forward sees the same global score budget.
-        TargetChunk packed;
-        std::vector<Candidate> local;
-        if (queries.size() > batch) {
-            for (auto cand : best[i]) {
-                append_query(packed, queries[cand.local_t_id]);
-                cand.local_t_id = local.size();
-                local.push_back(cand);
-            }
-        }
-        std::vector<ProfileAlign> ignored;
-        score_chunk_candidates(profiles[i], centers[i], packed.count ? packed : chunk,
-                               packed.count ? local : best[i], stats, true, false, 1e-3,
-                               opts.evalue_report, reverse[i], ignored);
-        if (packed.count)
-            for (auto& h : reverse[i]) h.t_global_id = best[i][h.t_global_id].local_t_id;
+    if (ids.empty()) return;
+    std::vector<QuerySeq> targets(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        targets[i] = db_query(db, ids[i]);
+        targets[i].id = i;
     }
-    return reverse;
-}
+    auto t_profiles = initial_profiles(targets, opts.threads);
+    auto edges = profile_neighbors(targets, t_profiles, db, stats, opts.threads);
+    // Neither reverse scoring nor profile comparison may boost an isolated target.
+    for (size_t i = 0; i < ids.size(); ++i)
+        if (!t_profiles[i].has_profile) mapping[ids[i]] = -1;
 
-ClusterSearch cluster_and_enrich_small(const std::vector<QuerySeq>& queries, const TargetChunk& db,
-                                       DbStats stats, const SearchOptions& opts,
-                                       const std::vector<uint8_t>& weak) {
-    auto clusters = verify_clusters(db, stats, opts.threads);
-    auto ids = select_centers(db, clusters);
-    ClusterSearch result;
-    result.mapping.assign(db.count, -1);
-    result.hits.resize(queries.size());
-    result.seeds.resize(queries.size());
-    if (ids.empty()) return result;
-    for (size_t i = 0; i < ids.size(); ++i) result.mapping[ids[i]] = i;
-    for (uint32_t c = 0; c < db.count; ++c)
-        if (result.mapping[c] < 0) clusters[c] = {};
-    std::vector<QuerySeq> centers(ids.size());
-    result.profiles.resize(ids.size());
+    TargetChunk qchunk;
+    std::vector<std::vector<Candidate>> rev_cands(ids.size());
+    for (uint32_t q = 0; q < queries.size(); ++q) {
+        append_sequence(qchunk, queries[q].name, queries[q].seq);
+        for (size_t rank = 0; rank < std::min<size_t>(400, hits[q].size()); ++rank) {
+            int ti = mapping[hits[q][rank].t_global_id];
+            if (ti >= 0) rev_cands[ti].push_back({uint32_t(ti), q, 100, 0});
+        }
+    }
+    Hits rev_hits(ids.size());
     #pragma omp parallel for num_threads(opts.threads) schedule(dynamic)
     for (size_t i = 0; i < ids.size(); ++i) {
-        auto c = ids[i];
-        auto aligns = std::move(clusters[c].aligns);
-        auto& seq = centers[i];
-        seq = db_query(db, c);
-        seq.id = i;
-        result.profiles[i] = build_next_profile(seq, init_blosum_profile(seq), aligns);
+        if (rev_cands[i].empty()) continue;
+        rev_hits[i] = score_forward_pairs(t_profiles[i], targets[i], qchunk, rev_cands[i],
+                                          stats, 1e-3, opts.evalue_report);
     }
 
-    auto reverse = reverse_search(queries, centers, result.profiles, stats, opts);
-    // Traverse centers in a fixed order. Keep only the strongest route
-    // to each target, with both intervals in the forward orientation.
-    std::vector<std::unordered_map<uint32_t, size_t>> slots(queries.size());
-    for (size_t i = 0; i < ids.size(); ++i) {
-        uint32_t c = ids[i];
-        for (const auto& rev : reverse[i]) {
-            auto q = rev.t_global_id;
+    // Group by query in selection order. Only the original top 400 can
+    // supply a reverse score, so new neighbors never propagate in turn.
+    std::vector<std::vector<std::pair<uint32_t, const Hit*>>> by_query(queries.size());
+    for (uint32_t i = 0; i < ids.size(); ++i)
+        for (const auto& rh : rev_hits[i])
+            by_query[rh.t_global_id].emplace_back(i, &rh);
+    #pragma omp parallel num_threads(opts.threads)
+    {
+        std::vector<int> slot(db.count, -1);
+        #pragma omp for schedule(dynamic)
+        for (size_t q = 0; q < queries.size(); ++q) {
+            auto& row = hits[q];
+            if (by_query[q].empty()) continue;
+            for (size_t k = 0; k < row.size(); ++k) slot[row[k].t_global_id] = k;
             const double space = double(std::max(1, queries[q].eff_len)) * stats.total_res;
-            bool seed = weak[q] && rev.evalue <= 1e-2;
-            auto update = [&](uint32_t t, double bits, uint16_t beg, uint16_t end) {
-                if (db.names[t] == queries[q].name) return;
-                auto& hits = result.hits[q];
-                auto [it, fresh] = slots[q].emplace(t, hits.size());
-                if (fresh) hits.emplace_back();
-                auto& h = hits[it->second];
-                if (!fresh && bits <= h.bitscore) return;
-                h.t_global_id = t;
-                h.target_name = db.names[t];
-                h.bitscore = bits;
-                h.evalue = std::clamp(space * std::exp2(-bits), 1e-300, 1e30);
-                h.q_beg = rev.t_beg;
-                h.q_end = rev.t_end;
-                h.t_beg = beg;
-                h.t_end = end;
-            };
-            // The center itself is a direct hit, with no damping.
-            update(c, rev.bitscore, rev.q_beg, rev.q_end);
-            if (seed) result.seeds[q].push_back(c);
-            if (rev.evalue > 0.1) continue;
-            for (const auto& e : clusters[c].members) {
-                double overlap = domain_overlap(rev, e);
-                if (overlap == 0) continue;
-                if (seed) result.seeds[q].push_back(e.member);
-                double bits = 0.88 * std::min(rev.bitscore, double(e.bitscore)) * overlap;
-                if (bits >= 20.0) update(e.member, bits, e.m_beg, e.m_end);
+            for (auto [i, rh] : by_query[q]) {
+                auto update = [&](uint32_t t, double bits, uint16_t beg, uint16_t end) {
+                    if (slot[t] < 0) {
+                        slot[t] = row.size();
+                        row.push_back({t, db.names[t]});
+                    }
+                    auto& h = row[slot[t]];
+                    if (bits <= h.bitscore) return;
+                    h.bitscore = bits;
+                    h.evalue = std::clamp(space * std::exp2(-bits), 1e-300, 1e6);
+                    h.q_beg = rh->t_beg;
+                    h.q_end = rh->t_end;
+                    h.t_beg = beg;
+                    h.t_end = end;
+                };
+                // Convert reverse bitscore from query-length to target-length normalization.
+                const double rev_bits = std::max(
+                    0.0, rh->bitscore + std::log2(std::max(1.0, double(queries[q].seq.size())) /
+                                                  std::max(1.0, double(db.seq_len(ids[i])))));
+                update(ids[i], rev_bits, rh->q_beg, rh->q_end);
+                if (rh->evalue > 5e-3) continue;
+                for (const auto& e : edges[i]) {
+                    if (db.names[e.member] == queries[q].name) continue;
+                    double overlap = domain_overlap(*rh, e);
+                    double bits = 0.88 * std::min(rev_bits, double(e.bitscore)) * overlap;
+                    if (bits >= 22.0) update(e.member, bits, e.m_beg, e.m_end);
+                }
             }
+            for (const auto& h : row) slot[h.t_global_id] = -1;
+            std::sort(row.begin(), row.end(), hit_order);
+            if (row.size() > size_t(opts.max_hits)) row.resize(opts.max_hits);
         }
     }
-    return result;
+    rescore_profile_profile(profiles, t_profiles, mapping, stats, opts.threads, hits);
+    for (auto& row : hits) std::sort(row.begin(), row.end(), hit_order);
 }
 
 void write_hits(const char* path, const std::vector<QuerySeq>& queries, Hits& hits) {
@@ -431,9 +355,8 @@ void write_hits(const char* path, const std::vector<QuerySeq>& queries, Hits& hi
     if (std::fclose(file) != 0 || !ok) throw std::runtime_error("Cannot write output file");
 }
 
-void run(const char* query_path, const char* db_path, const char* out_path, int threads) {
-    SearchOptions opts;
-    opts.threads = threads;
+void run(const char* query_path, const char* db_path, const char* out_path, const SearchOptions& opts) {
+    const int threads = opts.threads;
     auto queries = load_queries(query_path, threads);
     TargetStream stream(db_path, opts.chunk_bytes, threads);
     auto stats = stream.scan_stats();
@@ -446,20 +369,17 @@ void run(const char* query_path, const char* db_path, const char* out_path, int 
     const bool resident = use_msv && stream.next_chunk(chunk) && chunk.count == stats.n_seqs;
     auto mapping = resident ? all_vs_all_mapping(queries, chunk) : std::vector<int>{};
     const bool all_vs_all = !mapping.empty();
-    const bool cluster = resident && !all_vs_all && !queries.empty() && chunk.count <= 200'000 &&
-                         stats.total_res <= 100'000'000;
-    const int iterations = use_msv ? 4 : 3;
+    const bool enrich = resident && !all_vs_all && chunk.count <= 200'000 &&
+                        stats.total_res <= 100'000'000;
+    const int iterations = use_msv || stats.n_seqs <= 2'000'000 ? 4 : 3;
     auto profiles = initial_profiles(queries, threads);
     Hits hits(queries.size());
-    ClusterSearch centers;
-    std::vector<uint8_t> weak(queries.size());
     for (int iter = 0; iter < iterations; ++iter) {
         const bool last = iter + 1 == iterations;
-        if (last && cluster) centers = cluster_and_enrich_small(queries, chunk, stats, opts, weak);
-        const bool collect = !last || all_vs_all || !centers.profiles.empty();
+        const bool collect = !last || all_vs_all || enrich;
         const int msv_cap = all_vs_all
-            ? std::min(last ? 900 : 600, std::max(400, int(stats.n_seqs / 18)))
-            : std::min(last ? 6000 : 4500, std::max(600, int(stats.n_seqs / 12)));
+            ? std::min(last ? 800 : 500, std::max(400, int(stats.n_seqs / 18)))
+            : (last ? 6000 : 4500);
         const int seed_cap = stats.n_seqs <= 2'000'000 ? (last ? 6000 : 4500)
                            : stats.n_seqs <= 8'000'000 ? (last ? 3500 : 2500)
                                                       : (last ? 2000 : 1400);
@@ -471,33 +391,22 @@ void run(const char* query_path, const char* db_path, const char* out_path, int 
         index.build(profiles, pre);
         if (!resident) stream.reset();
         Alignments aligns(queries.size());
+        std::vector<std::vector<SavedHit>> saved(last && !resident ? queries.size() : 0);
         std::vector<std::vector<Candidate>> candidates;
         while (resident || stream.next_chunk(chunk)) {
             index.search_chunk(chunk, profiles, pre, candidates);
             #pragma omp parallel for num_threads(threads) schedule(dynamic)
             for (size_t q = 0; q < queries.size(); ++q) {
-                if (last && cluster && !centers.seeds[q].empty()) {
-                    std::vector<uint8_t> seen(chunk.count);
-                    for (const auto& c : candidates[q]) seen[c.local_t_id] = 1;
-                    for (auto t : centers.seeds[q]) {
-                        if (seen[t] || chunk.names[t] == queries[q].name) continue;
-                        seen[t] = 1;
-                        candidates[q].push_back({uint32_t(q), t});
-                    }
-                }
-                if (candidates[q].empty() && !(last && cluster && !centers.hits[q].empty())) continue;
+                if (candidates[q].empty()) continue;
                 std::vector<Hit> found;
                 std::vector<ProfileAlign> traces;
                 score_chunk_candidates(profiles[q], queries[q], chunk, candidates[q], stats,
-                                       last, collect, e_inc, e_rep,
-                                       found, traces);
+                                       last && resident, collect, e_inc, e_rep, found, traces);
                 if (last) {
-                    if (cluster) {
-                        for (auto& h : centers.hits[q]) found.push_back(std::move(h));
-                    }
                     std::erase_if(found, [&](const Hit& h) { return h.target_name == queries[q].name; });
                     for (auto& h : found) sanitize(h);
                     merge_top(hits[q], found, opts.max_hits, hit_order);
+                    if (!resident) save_top_hits(hits[q], chunk, saved[q]);
                 }
                 if (collect) {
                     remove_self_alignments(traces, chunk, queries[q].name);
@@ -506,18 +415,21 @@ void run(const char* query_path, const char* db_path, const char* out_path, int 
             }
             if (resident) break;
         }
+        if (last && !resident) {
+            #pragma omp parallel for num_threads(threads) schedule(dynamic)
+            for (size_t q = 0; q < queries.size(); ++q)
+                rescore_global_top(profiles[q], queries[q], saved[q], stats, e_inc, e_rep, hits[q]);
+        }
         if (collect) {
             #pragma omp parallel for num_threads(threads) schedule(dynamic)
-            for (size_t q = 0; q < queries.size(); ++q) {
-                if (cluster && iter == 1) weak[q] = aligns[q].size() <= 3;
+            for (size_t q = 0; q < queries.size(); ++q)
                 profiles[q] = build_next_profile(queries[q], profiles[q], aligns[q]);
-            }
         }
     }
     if (all_vs_all)
         rescore_profile_profile(profiles, profiles, mapping, stats, threads, hits);
-    else if (!centers.profiles.empty())
-        rescore_profile_profile(profiles, centers.profiles, centers.mapping, stats, threads, hits);
+    else if (enrich)
+        enrich_top_targets(queries, profiles, chunk, stats, opts, hits);
     write_hits(out_path, queries, hits);
 }
 
@@ -537,7 +449,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        crestsearch::run(argv[1], argv[2], argv[3], std::min(threads, omp_get_num_procs()));
+        crestsearch::run(argv[1], argv[2], argv[3], {std::min(threads, omp_get_num_procs())});
     } catch (const std::exception& e) {
         std::fprintf(stderr, "crestsearch: %s\n", e.what());
         return 1;

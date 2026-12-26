@@ -4,6 +4,11 @@ This file covers `align_sw.cpp` and `profile.cpp`. Constants are named as in the
 
 ## Scoring a candidate (`score_chunk_candidates`)
 
+Every bit score is charged `log2(tlen / avg_tlen)`, where `avg_tlen` is the mean length of the
+database. The E-value is then `n_seqs * K * m * tlen * exp(-lambda * S)`: a long target pays for
+its extra chance alignments and a short domain gains. The raw filter, the corrected score, the
+Forward score and the profile-profile score all use this charge, so scores compare across stages.
+
 1. A 16-lane striped Smith-Waterman pass scores every candidate. Hits whose raw E-value passes
    the report limit go on, at most the best 4500 per query and chunk (`kMaxAdjusted`).
 2. A second pass finds the start cell. The composition correction then uses only the aligned
@@ -46,15 +51,18 @@ and 200 and never exceeds the number of rows that cover the column.
 
 Residue frequencies use position-based weights times a confidence weight, `1 / (1 + E / 5e-4)`.
 They are mixed with BLOSUM62 pseudocounts of weight 12. The data weight is `M_eff - 1` up to 8 and
-grows as a logarithm after that (`data_weight`): 15 at `M_eff` 40 and 17 at 100. A large family
-thus never outweighs the pseudocounts by much, which limits drift. It does not remove it: 150 rows
-at 75% identity to the query still cost a remote target about a third of its bits.
+grows as a logarithm with slope 3 after that (`data_weight`): 18.4 at `M_eff` 40 and 21.6 at 100,
+which is 64% observed signal. This limits drift but does not remove it: 150 rows at 75% identity
+to the query still cost a remote target about 40% of its bits.
 
-Flanks of an alignment must gain more than 1.2 units per column (`kTrimTax`) to enter the profile.
+Flanks of an alignment must gain more than a fixed cost per column to enter the profile. The cost
+is 0.7 units up to 300,000 database sequences (`kTrimTaxSmall`), which keeps the weak flanks of
+remote domains, and 1.1 above that (`kTrimTaxLarge`), where over-extension is the larger risk.
 
 ## Profile against profile (`rescore_profile_profile`)
 
-The best 200 hits per query are rescored if at least one side has a profile.
+The best 250 hits per query (all-vs-all) or 300 (separate database) are rescored if at least one
+side has a profile.
 
 - The cell score is the log-odds that both columns emit the same residue (Soding 2005):
   `log(sum f_q * f_t / background)`. It is in nats by construction. No scale is estimated from the
@@ -71,9 +79,11 @@ The best 200 hits per query are rescored if at least one side has a profile.
 These steps run when queries and targets are the same set.
 
 1. `symmetrize_hits`: a pair gets its stronger score plus 12% of the weaker one. A hit of 20 bits
-   or more that exists in one direction only is copied to the other with 95% of its bits.
-2. `diffuse_hits`: ranking by diffusion (Weston et al. 2004) in two hops. Edges need E <= 5e-3, at
-   most 45 per protein. A path passes a protein only if the incoming and outgoing alignments
+   or more that exists in one direction only is copied to the other with 95% of its bits. The two
+   directions are charged for different target lengths, so the reverse score is converted first.
+2. `diffuse_hits`: ranking by diffusion (Weston et al. 2004) in three hops with decay 0.70. Edges
+   need E <= 2e-2, at most 60 per protein, and the 160 most active proteins pass score on in each
+   hop. An inflow `x` becomes `20 + 20 * log(1 + 25 * x)` bits. A path passes a protein only if the incoming and outgoing alignments
    share 35% of the shorter one, and only the shared part moves on. A two-domain protein thus does
    not connect its two families.
 

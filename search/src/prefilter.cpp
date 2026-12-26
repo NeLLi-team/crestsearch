@@ -76,7 +76,7 @@ struct Word {
 // score tightens the suffix bound. Equal-score ties follow traversal order.
 template<int Span>
 struct Neighborhood {
-    Word words[Span == 3 ? 80 : 44];
+    Word words[Span == 3 ? 80 : 50];
     int suffix[weight<Span> + 1]{};
     int capacity, floor, count;
 
@@ -112,10 +112,10 @@ struct Seed {
 template<int Span>
 void make_seeds(const QueryProfile& prof, uint32_t base, int iteration,
                 std::vector<Seed>& dest) {
-    int floor = Span == 3 ? (iteration || prof.len < 90 ? 10 : 11) : (iteration ? 15 : 16);
+    int floor = Span == 3 ? (iteration || prof.len < 90 ? 10 : 11) : (iteration ? 14 : 15);
     int single = (Span == 3 ? 19 : 30) * PSSM_SCALE;
     Neighborhood<Span> neighbors;
-    neighbors.capacity = Span == 3 ? 80 : (iteration ? 44 : 36);
+    neighbors.capacity = Span == 3 ? 80 : (iteration ? 50 : 42);
     dest.reserve(size_t(prof.len) * (Span == 3 ? 24 : neighbors.capacity));
     std::vector<Column<Span>> columns(prof.len);
     int valid = 0;
@@ -228,15 +228,6 @@ bool supported(const uint8_t* query, const uint8_t* target) {
 }  // namespace
 
 namespace detail {
-
-// The database sketches and query scanner must use the same alphabet and shape.
-void spaced_words(const uint8_t* seq, int len, std::vector<uint32_t>& codes) {
-    codes.clear();
-    for (int i = 0, valid = 0; i < len; ++i) {
-        valid = seq[i] < AA_X ? valid + 1 : 0;
-        if (valid >= 7) codes.push_back(seed_code<7>(seq + i - 6));
-    }
-}
 
 // Anchor the HSP on the complete seed (including the skipped positions).
 // Return the score and the last seed start covered by the right extension.
@@ -439,7 +430,7 @@ struct Scanner {
         auto [score, covered] = detail::ungapped(prof, clean.data() + padding, len, pos, j, block.span);
         int length_term = std::min(prof.len, len) / 28;
         int minimum = opts.high_sensitivity ? std::min(22, 13 + length_term)
-                                            : std::min(opts.iteration == 0 ? 23 : 21, 14 + length_term);
+                                            : std::min(opts.iteration == 0 ? 22 : 20, 13 + length_term);
         if (score < minimum * PSSM_SCALE) return covered;
         auto& b = best[q];
         if (b.visit != tid) {

@@ -266,7 +266,7 @@ void test_effective_number() {
     std::printf("    M_eff: 100 diverse rows %.1f, 100 clustered rows %.1f\n", n_diverse, n_cluster);
     CHECK(n_diverse > 80.0 && n_diverse <= 101.0);
     CHECK(n_cluster < 5.0);
-    // The data weight saturates: at M_eff = 100 it is 17.1 against 12 for the pseudocounts (59%).
+    // The data weight saturates: at M_eff = 100 it is 21.6 against 12 for the pseudocounts (64%).
     double observed = 0.0, kept = 0.0;
     for (size_t p = 0; p < 200; ++p) {
         for (size_t b = 0; b < AA_ALPHA; ++b) {
@@ -278,7 +278,7 @@ void test_effective_number() {
         }
     }
     std::printf("    profile keeps %.2f of the observed signal at M_eff 100\n", kept / observed);
-    CHECK(kept / observed > 0.55 && kept / observed < 0.90);
+    CHECK(kept / observed > 0.60 && kept / observed < 0.90);
 
     // Rows with a large bias share never enter the profile.
     for (auto& a : diverse) a.cbs_adj = 30.0f;
@@ -474,19 +474,24 @@ void test_profile_profile() {
     std::puts("ok  rescoring works with one profile, skips pairs without any, and is equal on 1 and 4 threads");
 }
 
-// A -30%- B -30%- C, plus proteins with domains D1+D2 where A matches D1 only.
+// A chain A - B - C - D - E with 30% identity per step, plus proteins with domains D1+D2 where A
+// matches D1 only. The direct hit A-B starts the propagation, so E needs all three hops.
 void test_hit_graph() {
     constexpr int kReps = 20, kDecoys = 60, kLen = 160;
     double identity = 0.0, direct = 0.0, linked = 0.0;
     double worst_c = 1e9, best_d2 = 0.0, best_decoy = 0.0;
     int ranked_first = 0, crossed = 0;
+    std::array<double, 2> far_bits{};  // D and E
+    std::array<int, 2> far_first{};
     for (int rep = 0; rep < kReps; ++rep) {
         const Sequence a = random_sequence(kLen);
         const Sequence b = evolve(a, 0.30);
         const Sequence c = evolve(b, 0.30);
+        const Sequence d = evolve(c, 0.30);
+        const Sequence e = evolve(d, 0.30);
         const Sequence d2 = random_sequence(kLen);
         const Sequence chimera = concat({evolve(a, 0.45), evolve(d2, 0.6)});
-        std::vector<Sequence> all = {a, b, c, chimera, evolve(chimera, 0.6), evolve(d2, 0.5), evolve(d2, 0.5)};
+        std::vector<Sequence> all = {a, b, c, chimera, evolve(chimera, 0.6), evolve(d2, 0.5), evolve(d2, 0.5), d, e};
         const size_t first_decoy = all.size();
         for (int i = 0; i < kDecoys; ++i) all.push_back(random_sequence(kLen));
         for (size_t p = 0; p < kLen; ++p) identity += (a[p] == c[p]) / static_cast<double>(kLen * kReps);
@@ -508,9 +513,12 @@ void test_hit_graph() {
         direct += bits_by_target(hits[0], all.size())[2] / kReps;
         // A has no hit on C or on the second two-domain protein, as after a failed prefilter. It
         // reaches the second one through the first, and may carry only D1 along.
-        for (const size_t other : {2, 4}) {
-            std::erase_if(hits[0], [other](const Hit& h) { return h.t_global_id == other; });
-            std::erase_if(hits[other], [](const Hit& h) { return h.t_global_id == 0; });
+        // The chain keeps only the hits between direct neighbors.
+        constexpr std::array<std::array<size_t, 2>, 7> kRemoved = {
+            {{0, 2}, {0, 4}, {0, 7}, {0, 8}, {1, 7}, {1, 8}, {2, 8}}};
+        for (const auto& [x, y] : kRemoved) {
+            std::erase_if(hits[x], [y](const Hit& h) { return h.t_global_id == y; });
+            std::erase_if(hits[y], [x](const Hit& h) { return h.t_global_id == x; });
         }
         // Without a path to them, the D2-only proteins can gain the mutual bonus and nothing else.
         std::array<double, 2> limit{};
@@ -530,15 +538,172 @@ void test_hit_graph() {
         best_d2 = std::max({best_d2, bits[5], bits[6]});
         best_decoy = std::max(best_decoy, decoy);
         for (size_t t = 0; t < 2; ++t) crossed += bits[5 + t] > limit[t] + 1e-9;
-        ranked_first += bits[2] > std::max({decoy, bits[5], bits[6]});
+        const double unrelated = std::max({decoy, bits[5], bits[6]});
+        ranked_first += bits[2] > unrelated;
+        for (size_t t = 0; t < 2; ++t) {
+            far_bits[t] += bits[7 + t] / kReps;
+            far_first[t] += bits[7 + t] > unrelated;
+        }
     }
     std::printf("    A vs C: identity %.3f, direct %.1f bits, through B %.1f bits (lowest %.1f), above all unrelated in %d of %d\n",
                 identity, direct, linked, worst_c, ranked_first, kReps);
     std::printf("    best D2-only protein %.1f bits, best decoy %.1f bits; raised by the graph: %d of %d\n",
                 best_d2, best_decoy, crossed, 2 * kReps);
+    std::printf("    A vs D %.1f bits, above all unrelated in %d of %d; A vs E %.1f bits, %d of %d\n",
+                far_bits[0], far_first[0], kReps, far_bits[1], far_first[1], kReps);
     CHECK(ranked_first >= kReps * 9 / 10);
-    CHECK(crossed <= 2 * kReps / 5);
-    std::puts("ok  the hit graph recovers A-B-C and does not cross a two-domain protein");
+    CHECK(far_first[0] >= kReps * 9 / 10);
+    CHECK(far_bits[1] > 20.0);
+    CHECK(crossed <= 2 * kReps / 10);
+    std::puts("ok  the hit graph recovers A-B-C-D and does not cross a two-domain protein");
+}
+
+// The mean database length sets the length adjustment. Changing n_seqs at a fixed total changes
+// only that mean, so it isolates the adjustment.
+void test_length_normalization() {
+    // 110 + 110 candidates: all of them get a Forward score when it is on.
+    constexpr int kPerLength = 110, kReps = 10, kShort = 150, kLong = 900;
+    for (const bool use_forward : {false, true}) {
+        double short_bits = 0.0, long_bits = 0.0;
+        for (int rep = 0; rep < kReps; ++rep) {
+            const QuerySeq q = make_query(random_sequence(150));
+            std::vector<Sequence> targets;
+            for (int i = 0; i < 2 * kPerLength; ++i) targets.push_back(random_sequence(i < kPerLength ? kShort : kLong));
+            const TargetChunk chunk = make_chunk(targets);
+            std::vector<Hit> hits;
+            std::vector<ProfileAlign> ignored;
+            score_chunk_candidates(init_blosum_profile(q), q, chunk, all_candidates(chunk),
+                                   {chunk.count, chunk.seq_data.size()}, use_forward, false, 1e-2, 1e6, hits, ignored);
+            const auto bits = bits_by_target(hits, targets.size());
+            short_bits += std::accumulate(bits.begin(), bits.begin() + kPerLength, 0.0) / (kPerLength * kReps);
+            long_bits += std::accumulate(bits.begin() + kPerLength, bits.end(), 0.0) / (kPerLength * kReps);
+        }
+        std::printf("    %s: random targets of 150 aa %.2f bits, of 900 aa %.2f bits (%.2f without adjustment)\n",
+                    use_forward ? "Forward" : "SW     ", short_bits, long_bits, long_bits + std::log2(6.0));
+        CHECK(long_bits < short_bits + 0.5);
+        CHECK(long_bits > short_bits - 2.0);
+    }
+
+    // A short target gains exactly log2(avg / tlen) with and without Forward. A report limit just
+    // above its adjusted E-value must not lose it, although its plain E-value is 10 times higher.
+    int kept = 0, total = 0;
+    for (int rep = 0; rep < 20; ++rep) {
+        const QuerySeq q = make_query(random_sequence(150));
+        std::vector<Sequence> targets;
+        for (int i = 0; i < 10; ++i) {
+            targets.push_back(evolve(Sequence(q.seq.begin() + 50, q.seq.begin() + 100), 0.5));
+        }
+        const TargetChunk chunk = make_chunk(targets);
+        const QueryProfile prof = init_blosum_profile(q);
+        const DbStats same_length{100'000, 5'000'000}, ten_times{10'000, 5'000'000};
+        for (const bool use_forward : {false, true}) {
+            const auto search = [&](const DbStats& stats, double e_report) {
+                std::vector<Hit> hits;
+                std::vector<ProfileAlign> ignored;
+                score_chunk_candidates(prof, q, chunk, all_candidates(chunk), stats, use_forward, false, 1e-2, e_report, hits, ignored);
+                return hits;
+            };
+            const auto plain = bits_by_target(search(same_length, 1e6), targets.size());
+            for (const Hit& h : search(ten_times, 1e6)) {
+                const double before = plain[h.t_global_id];
+                if (before > 0.0) CHECK(std::abs(h.bitscore - before - std::log2(10.0)) < 1e-9);
+                const auto strict = search(ten_times, h.evalue * 1.001);
+                ++total;
+                kept += std::any_of(strict.begin(), strict.end(), [&](const Hit& x) { return x.t_global_id == h.t_global_id; });
+            }
+        }
+    }
+    std::printf("    short homologs kept at their own E-value: %d of %d\n", kept, total);
+    CHECK(total == 400 && kept == total);
+    std::puts("ok  scores do not depend on target length and short homologs pass the raw filter");
+}
+
+// The two directions of a pair are charged for different targets, 3 bits apart here.
+void test_reverse_length() {
+    const std::vector<QueryProfile> profiles = {init_blosum_profile(make_query(random_sequence(100), 0)),
+                                                init_blosum_profile(make_query(random_sequence(800), 1))};
+    std::vector<std::vector<Hit>> hits(2);
+    for (size_t q = 0; q < 2; ++q) {
+        Hit h;
+        h.t_global_id = 1 - q;
+        h.target_name = "t" + std::to_string(1 - q);
+        h.bitscore = q == 0 ? 40.0 : 50.0;
+        h.q_end = h.t_end = 99;
+        hits[q].push_back(h);
+    }
+    rescore_profile_profile(profiles, profiles, {0, 1}, {2, 900}, 1, hits);
+    CHECK(std::abs(hits[0][0].bitscore - (47.0 + 0.12 * 40.0)) < 1e-9);
+    CHECK(std::abs(hits[1][0].bitscore - (50.0 + 0.12 * 43.0)) < 1e-9);
+    std::puts("ok  reverse scores are converted to the length of the forward target");
+}
+
+// An identical core followed by 60 columns that gain `rate` units each on average. Every block of
+// 20 columns has its positive scores at its end, so a trimmed flank disappears completely.
+void test_adaptive_trim() {
+    constexpr uint8_t kAla = 0, kGly = 7, kSer = 15;  // A scores 8 with A, 2 with S and 0 with G
+    constexpr size_t kCore = 80, kFlank = 60;
+    const std::array<std::pair<double, Sequence>, 4> tails = {{{0.6, {kSer, kSer, kAla}},
+                                                               {0.8, {kAla, kAla}},
+                                                               {1.0, {kSer, kSer, kAla, kAla}},
+                                                               {1.2, {kAla, kAla, kAla}}}};
+    const Sequence core = random_sequence(kCore);
+    const QuerySeq q = make_query(concat({core, Sequence(kFlank, kAla)}));
+    std::vector<Sequence> targets;
+    for (const auto& [rate, tail] : tails) {
+        const Sequence block = concat({Sequence(20 - tail.size(), kGly), tail});
+        targets.push_back(concat({core, block, block, block}));
+    }
+    const TargetChunk chunk = make_chunk(targets);
+    const auto flank_kept = [&](uint64_t n_seqs) {
+        std::vector<Hit> hits;
+        std::vector<ProfileAlign> aligns;
+        score_chunk_candidates(init_blosum_profile(q), q, chunk, all_candidates(chunk), {n_seqs, 60'000'000},
+                               false, true, 1e-2, 1e6, hits, aligns);
+        CHECK(aligns.size() == tails.size());
+        std::array<bool, 4> kept{};
+        for (const ProfileAlign& a : aligns) {
+            CHECK(a.q_end == kCore - 1 || a.q_end == kCore + kFlank - 1);
+            kept[a.t_global_id] = a.q_end > kCore;
+        }
+        return kept;
+    };
+    CHECK((flank_kept(300'000) == std::array{false, true, true, true}));   // 0.6 < tax < 0.8
+    CHECK((flank_kept(300'001) == std::array{false, false, false, true})); // 1.0 < tax < 1.2
+    std::puts("ok  the trim cost lies in 0.6-0.8 up to 300000 sequences and in 1.0-1.2 above");
+}
+
+// Time of the graph steps on an all-vs-all search of 13827 proteins: families of 60 with confident
+// hits, and 200 chance hits per query. No profile is enriched, so no pair is realigned.
+void test_graph_speed() {
+    constexpr size_t kNodes = 13827, kFamily = 60, kChance = 200;
+    std::vector<QueryProfile> profiles;
+    std::vector<std::vector<Hit>> hits(kNodes);
+    std::vector<int> mapping(kNodes);
+    std::iota(mapping.begin(), mapping.end(), 0);
+    const DbStats stats{kNodes, kNodes * 180};
+    for (size_t q = 0; q < kNodes; ++q) {
+        profiles.push_back(init_blosum_profile(make_query(random_sequence(180), static_cast<uint32_t>(q))));
+        const auto add = [&](size_t t, double bits) {
+            if (t == q || t >= kNodes) return;
+            Hit h;
+            h.t_global_id = t;
+            h.target_name = "t" + std::to_string(t);
+            h.bitscore = bits;
+            h.evalue = 180.0 * static_cast<double>(stats.total_res) * std::exp2(-bits);
+            h.q_end = h.t_end = 179;
+            hits[q].push_back(std::move(h));
+        };
+        const size_t first = q / kFamily * kFamily;
+        for (size_t t = first; t < first + kFamily; ++t) add(t, 28.0 + 60.0 * uniform());
+        for (size_t i = 0; i < kChance; ++i) add(rng() % kNodes, 10.0 + 14.0 * uniform());
+        std::sort(hits[q].begin(), hits[q].end(), [](const Hit& a, const Hit& b) { return a.evalue < b.evalue; });
+    }
+    const auto begin = Clock::now();
+    rescore_profile_profile(profiles, profiles, mapping, stats, 8, hits);
+    const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
+    std::printf("    graph steps on %zu proteins: %.2f s on 8 threads\n", kNodes, seconds);
+    CHECK(seconds < 2.0);
+    std::puts("ok  the hit graph stays within its time budget");
 }
 
 void test_search_determinism() {
@@ -586,5 +751,9 @@ int main() {
     test_profile_profile();
     test_hit_graph();
     test_search_determinism();
+    test_length_normalization();
+    test_reverse_length();
+    test_adaptive_trim();
+    test_graph_speed();
     std::puts("all part 2 tests passed");
 }

@@ -59,8 +59,11 @@ constexpr double kFwdRelocate = 7.0;
 constexpr double kFwdMultiRatio = 0.75;
 constexpr double kFwdBlend = 0.60;
 constexpr double kFwdK = 2.0;
-// Alignment trimming: per-column cost that a flank must out-score to stay in the profile.
-constexpr double kTrimTax = 1.2;
+// Alignment trimming: per-column cost that a flank must out-score to stay in the profile. Small
+// databases keep the weak flanks of remote domains; in large ones over-extension is the larger risk.
+constexpr double kTrimTaxSmall = 0.7;
+constexpr double kTrimTaxLarge = 1.1;
+constexpr uint64_t kSmallDbSeqs = 300'000;
 
 constexpr size_t kMaxForward = 1200;        // Forward-rescored hits per query and chunk
 constexpr size_t kSmallCandidates = 1000;   // up to this many candidates, Forward takes only the
@@ -640,10 +643,10 @@ double composition_adjusted_forward(double z, double lambda_u, double raw, const
 // ---------------------------------------------------------------- traceback
 
 // Exact global alignment inside the box of a local alignment, projected onto query columns.
-// Ends that do not out-score kTrimTax per column are trimmed, so that weak extensions into
+// Ends that do not out-score trim_tax per column are trimmed, so that weak extensions into
 // unrelated flanking domains never reach the profile. Returns false for oversized boxes.
 bool trace_alignment(const QueryProfile& prof, const uint8_t* target, const LocalAlignment& aln,
-                     ProfileAlign& out) {
+                     double trim_tax, ProfileAlign& out) {
     constexpr int kNegInf = std::numeric_limits<int>::min() / 2;
     enum : uint8_t { FROM_DIAG = 0, FROM_INS = 1, FROM_DEL = 2, SRC = 3, INS_EXT = 4, DEL_EXT = 8 };
     const int nq = aln.q_end - aln.q_beg + 1;
@@ -722,12 +725,12 @@ bool trace_alignment(const QueryProfile& prof, const uint8_t* target, const Loca
         }
     }
 
-    // Best-scoring sub-interval after charging every column kTrimTax.
+    // Best-scoring sub-interval after charging every column trim_tax.
     double run = 0.0, best = 0.0;
     int run_beg = 0, beg = 0, end = -1;
     for (int k = 0; k < nq; ++k) {
         if (run <= 0.0) { run = 0.0; run_beg = k; }
-        run += gain[static_cast<size_t>(k)] - kTrimTax;
+        run += gain[static_cast<size_t>(k)] - trim_tax;
         if (run > best) { best = run; beg = run_beg; end = k; }
     }
     if (end < beg) return false;
@@ -858,6 +861,14 @@ void score_chunk_candidates(const QueryProfile& prof,
     const auto to_evalue = [space](double bits) {
         return std::clamp(space * std::exp(-LN2 * bits), 1e-300, 1e30);
     };
+    // Every bit score is relative to a target of average length: a long target offers more places
+    // for a chance alignment. E-values then follow n_seqs * K * m * tlen * exp(-lambda * S).
+    const double avg_tlen = std::max(1.0, static_cast<double>(db_stats.total_res) /
+                                              std::max(1.0, static_cast<double>(db_stats.n_seqs)));
+    const auto length_adjusted = [avg_tlen](double bits, int tlen) {
+        return std::max(0.0, bits - std::log2(std::max(1.0, static_cast<double>(tlen)) / avg_tlen));
+    };
+    const double trim_tax = db_stats.n_seqs <= kSmallDbSeqs ? kTrimTaxSmall : kTrimTaxLarge;
 
     struct Scored {
         uint32_t local_id = 0;
@@ -872,14 +883,16 @@ void score_chunk_candidates(const QueryProfile& prof,
         return a.local_id < b.local_id;
     };
 
-    // Composition adjustment only lowers a score, so the raw E-value is a safe filter. Start
-    // cells and composition statistics are computed for the best raw scores only.
+    // Composition adjustment only lowers a score, so the raw E-value is a safe filter as long as
+    // it uses the same length adjustment, which raises the score of a short target. Start cells
+    // and composition statistics are computed for the best raw scores only.
     const double e_pass = use_forward_rescore ? e_report * kForwardSlack : e_report;
     struct RawScore { int score; uint32_t local_id; };
     std::vector<RawScore> passed;
     for (const Candidate& c : cands) {
-        const int raw = sw_striped<false>(striped, chunk.seq_ptr(c.local_t_id), chunk.seq_len(c.local_t_id), ws).score;
-        if (raw == 0 || to_evalue(to_bits(prof.lambda_g * raw, prof.k_g)) > e_pass) continue;
+        const int tlen = chunk.seq_len(c.local_t_id);
+        const int raw = sw_striped<false>(striped, chunk.seq_ptr(c.local_t_id), tlen, ws).score;
+        if (raw == 0 || to_evalue(length_adjusted(to_bits(prof.lambda_g * raw, prof.k_g), tlen)) > e_pass) continue;
         passed.push_back({raw, c.local_t_id});
     }
     if (passed.size() > kMaxAdjusted) {
@@ -892,11 +905,12 @@ void score_chunk_candidates(const QueryProfile& prof,
     std::vector<Scored> scored;
     for (const RawScore& r : passed) {
         const uint8_t* target = chunk.seq_ptr(r.local_id);
+        const int tlen = chunk.seq_len(r.local_id);
         Scored s;
         s.local_id = r.local_id;
-        s.aln = sw_striped<true>(striped, target, chunk.seq_len(r.local_id), ws);
+        s.aln = sw_striped<true>(striped, target, tlen, ws);
         s.cbs = composition_adjusted_score(prof, target, s.aln);
-        s.bits = to_bits(prof.lambda_g * s.cbs.adjusted, prof.k_g);
+        s.bits = length_adjusted(to_bits(prof.lambda_g * s.cbs.adjusted, prof.k_g), tlen);
         s.evalue = to_evalue(s.bits);
         if (s.evalue <= e_pass) scored.push_back(s);
     }
@@ -912,7 +926,8 @@ void score_chunk_candidates(const QueryProfile& prof,
             const auto relocate = static_cast<float>(std::exp(-kFwdRelocate) / (static_cast<double>(prof.len) * tlen));
             const double z = forward.score(chunk.seq_ptr(s.local_id), tlen, relocate);
             const double z_adj = composition_adjusted_forward(z, prof.lambda_u, s.aln.score, s.cbs);
-            s.bits = kFwdBlend * to_bits(z_adj, kFwdK) + (1.0 - kFwdBlend) * s.bits;
+            // Both terms carry the length adjustment, so hits with and without a Forward score compare.
+            s.bits = kFwdBlend * length_adjusted(to_bits(z_adj, kFwdK), tlen) + (1.0 - kFwdBlend) * s.bits;
             s.evalue = to_evalue(s.bits);
         }
         std::sort(scored.begin(), scored.end(), ranks_before);
@@ -933,7 +948,7 @@ void score_chunk_candidates(const QueryProfile& prof,
         hit.t_end = static_cast<uint16_t>(s.aln.t_end);
         if (collect_alignments && s.evalue <= e_include) {
             ProfileAlign align;
-            if (trace_alignment(prof, chunk.seq_ptr(s.local_id), s.aln, align)) {
+            if (trace_alignment(prof, chunk.seq_ptr(s.local_id), s.aln, trim_tax, align)) {
                 align.t_global_id = hit.t_global_id;
                 align.evalue = hit.evalue;
                 align.bitscore = hit.bitscore;

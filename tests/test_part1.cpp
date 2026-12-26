@@ -88,6 +88,13 @@ struct Fasta {
         auto n = write(fd, data.data(), data.size());
         assert(n == static_cast<ssize_t>(data.size()));
     }
+    std::string read_all() const {
+        auto len = lseek(fd, 0, SEEK_END);
+        assert(len >= 0);
+        std::string text(len, '\0');
+        assert(pread(fd, text.data(), text.size(), 0) == len);
+        return text;
+    }
     ~Fasta() { close(fd); }
 };
 
@@ -249,6 +256,21 @@ static void test_diagonals() {
     auto seven = init_blosum_profile({0, "", encode("AAAAAAA"), 7});
     auto hit = search({seven}, spaced, false, 1, 1);
     assert(hit[0].size() == 1 && hit[0][0].ungapped_score == 14 * PSSM_SCALE);
+
+    // A single spaced word, with no alternative seed or extension. The
+    // skipped positions bring the total down to the 13-point short HSP cutoff.
+    for (int iter : {0, 1}) {
+        int floor = iter == 0 ? 15 : 14;
+        auto p = seven;
+        for (int i : {0, 1, 2, 4, 6}) p.pssm[i * 21] = 3 * PSSM_SCALE;
+        p.pssm[0] = (floor - 12) * PSSM_SCALE;
+        p.pssm[3 * 21 + 17] = (13 - floor) * PSSM_SCALE;
+        p.pssm[5 * 21 + 17] = 0;
+        auto threshold = search({p}, spaced, false, 1, 1, false, iter);
+        assert(threshold[0].size() == 1 && threshold[0][0].ungapped_score == 13 * PSSM_SCALE);
+        --p.pssm[3 * 21 + 17];
+        assert(search({p}, spaced, false, 1, 1, false, iter)[0].empty());
+    }
 
     // An early strong word must not hide a later, better HSP on this diagonal.
     TargetChunk separate;
@@ -642,18 +664,70 @@ static std::string fasta_record(const std::string& name, const uint8_t* seq, int
     return text + "\n";
 }
 
-static std::string run_fasta(const Fasta& queries, const Fasta& db, int threads) {
+static std::string run_fasta(const Fasta& queries, const Fasta& db, int threads,
+                             size_t chunk_bytes = SearchOptions{}.chunk_bytes) {
     Fasta out("");
-    run(queries.path.c_str(), db.path.c_str(), out.path.c_str(), threads);
-    auto len = lseek(out.fd, 0, SEEK_END);
-    assert(len >= 0);
-    std::string text(len, '\0');
-    auto n = pread(out.fd, text.data(), text.size(), 0);
-    assert(n == len);
-    return text;
+    run(queries.path.c_str(), db.path.c_str(), out.path.c_str(), {threads, chunk_bytes});
+    return out.read_all();
 }
 
-static void test_cluster() {
+static void test_global_forward() {
+    // All matches are exact fragments, so profile construction rejects them
+    // as redundant. Vary length and tie order across many 2000-byte chunks.
+    constexpr int count = 4017;
+    std::mt19937 rng(6841);
+    auto seq = background(rng, 80);
+    Fasta input(fasta_record("q", seq.data(), seq.size()) +
+                fasta_record("suffix", seq.data() + 13, seq.size() - 13));
+    std::string text;
+    for (uint32_t t = 0; t < count; ++t) {
+        int begin = (t * 7) % 16;
+        text += fasta_record("t" + std::to_string(count - t), seq.data() + begin, seq.size() - begin);
+    }
+    // Force the same non-MSV schedule even when the entire file fits.
+    for (int t = count; t <= 300'000; ++t) text += ">x\nX\n";
+    Fasta db(text);
+    TargetStream stream(db.path, text.size(), 1);
+    auto stats = stream.scan_stats();
+    TargetChunk full;
+    assert(stream.next_chunk(full) && full.count == 300'001);
+    auto qs = load_queries(input.path, 1);
+    Hits expected(qs.size());
+    std::vector<ProfileAlign> ignored;
+    for (const auto& q : qs) {
+        auto p = init_blosum_profile(q);
+        std::vector<Candidate> all;
+        for (uint32_t t = 0; t < count; ++t) all.push_back({q.id, t});
+        auto& row = expected[q.id];
+        score_chunk_candidates(p, q, full, all, stats, false, false, 5e-4, 1e6, row, ignored);
+        assert(row.size() == count);
+        std::sort(row.begin(), row.end(), hit_order);
+        row.resize(4000);
+        // Score each pair independently using its database ID to avoid
+        // inheriting any batch-dependent Forward limit in the reference.
+        std::vector<Hit> single;
+        for (int rank = 0; rank < 1000; ++rank) {
+            auto& h = row[rank];
+            score_chunk_candidates(p, q, full, {{q.id, uint32_t(h.t_global_id)}}, stats,
+                                   true, false, 5e-4, 1e6, single, ignored);
+            assert(single.size() == 1 && single[0].bitscore != h.bitscore);
+            h = single[0];
+        }
+    }
+    assert(expected[0][0].t_global_id != expected[1][0].t_global_id);
+    Fasta out("");
+    write_hits(out.path.c_str(), qs, expected);
+    auto reference = out.read_all();
+    assert(std::count(reference.begin(), reference.end(), '\n') == 8000);
+    for (int threads : {1, 4}) {
+        assert(run_fasta(input, db, threads) == reference);
+        assert(run_fasta(input, db, threads, 2000) == reference);
+    }
+    std::printf("Global Forward matches 1000 direct scores and 3000 unchanged hits per query, "
+                "single and 2000-byte chunks, 1 and 4 threads\n");
+}
+
+static void test_enrich_top_targets() {
     // Intervals are inclusive. Check the 40% boundary on the shorter domain.
     Hit segment;
     segment.q_beg = 10;
@@ -708,65 +782,88 @@ static void test_cluster() {
     DbStats stats{db.count, db.seq_data.size()};
     std::vector<QuerySeq> queries{{0, "weak", query, len}, {1, "rich", query, len},
                                   {2, "other", other, int(other.size())}};
-    for (uint32_t i = 3; i < 48; ++i)
+    queries.push_back({3, "unseeded", query, len});
+    auto decoy = db_query(db, 0);
+    decoy.id = 4;
+    decoy.name = "decoy";
+    queries.push_back(decoy);
+    queries.push_back({5, "inside", query, len});
+    queries.push_back({6, "outside", query, len});
+    queries.push_back({7, db.names[decoys], query, len});
+    for (uint32_t i = 8; i < 48; ++i)
         queries.push_back({i, "noise" + std::to_string(i), background(rng, 160), 160});
-    std::vector<uint8_t> weak(queries.size(), 1);
-    weak[1] = 0;
-    auto reverse = [&](int threads) {
-        SearchOptions opts;
-        opts.threads = threads;
-        return cluster_and_enrich_small(queries, db, stats, opts, weak);
+    // A shared target must give the same reverse score to identical queries
+    // on both sides of the scorer's 220-pair Forward budget.
+    const size_t repeat_start = queries.size();
+    for (uint32_t i = 0; i < 220; ++i)
+        queries.push_back({uint32_t(queries.size()), "repeat" + std::to_string(i), other, int(other.size())});
+    auto profiles = initial_profiles(queries, 1);
+    profiles[4].has_profile = true;
+    Hits original(queries.size());
+    // Only the chimera is a known match. The other five family members
+    // and the unrelated domain can appear only via a qualifying edge.
+    Hit seed{center, db.names[center], 1e5, 10};
+    original[0] = original[2] = original[7] = {seed};
+    original[1] = {{center, db.names[center], 1e-300, 2000}};
+    original[4] = {{0, db.names[0], 1e5, 10}};
+    for (int q : {5, 6}) {
+        for (uint32_t t = 0; t < (q == 5 ? 399u : 400u); ++t)
+            original[q].push_back({t, db.names[t], 1e-300, 2000});
+        original[q].push_back(seed);
+    }
+    for (size_t q = 8; q < repeat_start; ++q)
+        original[q].push_back({q, db.names[q], 1e5, 10});
+    for (size_t q = repeat_start; q < queries.size(); ++q) original[q] = {seed};
+    auto enrich = [&](int threads) {
+        Hits hits = original;
+        enrich_top_targets(queries, profiles, db, stats, SearchOptions{threads}, hits);
+        return hits;
     };
-    auto one = reverse(1), four = reverse(4);
-    assert(one.mapping == four.mapping && one.seeds == four.seeds);
-    assert(one.mapping[center] >= 0 && one.profiles[one.mapping[center]].has_profile);
+    auto one = enrich(1), four = enrich(4);
     for (size_t q = 0; q < queries.size(); ++q) {
-        assert(one.hits[q].size() == four.hits[q].size());
-        for (size_t i = 0; i < one.hits[q].size(); ++i) {
-            const auto& a = one.hits[q][i];
-            const auto& b = four.hits[q][i];
+        assert(one[q].size() == four[q].size());
+        assert(std::is_sorted(one[q].begin(), one[q].end(), hit_order));
+        std::unordered_set<uint64_t> seen;
+        for (size_t i = 0; i < one[q].size(); ++i) {
+            const auto& a = one[q][i];
+            const auto& b = four[q][i];
+            assert(seen.insert(a.t_global_id).second);
             assert(a.t_global_id == b.t_global_id && a.target_name == b.target_name &&
                    a.bitscore == b.bitscore && a.evalue == b.evalue &&
                    a.q_beg == b.q_beg && a.q_end == b.q_end && a.t_beg == b.t_beg && a.t_end == b.t_end);
         }
     }
     auto hit = [&](int q, uint32_t t) -> const Hit* {
-        for (const auto& h : one.hits[q]) if (h.t_global_id == t) return &h;
+        for (const auto& h : one[q]) if (h.t_global_id == t) return &h;
         return nullptr;
     };
     const Hit* found = hit(0, center);
-    assert(found && found->evalue <= 1e-2 && found->t_end < len + 20);
+    assert(found && found->evalue <= 5e-3 && found->t_end < len + 20);
     assert(std::abs(found->evalue / (len * double(stats.total_res) * std::exp2(-found->bitscore)) - 1) < 1e-10);
+    assert(one[0].size() == 6 && one[1].size() == 6 && hit(1, center) && hit(1, center)->bitscore == 2000);
     for (uint32_t t = decoys; t < center; ++t) {
-        assert(one.mapping[t] < 0);  // Only propagation can produce these hits.
         const auto* h = hit(0, t);
-        assert(h && h->bitscore >= 20 && h->bitscore <= 0.88 * found->bitscore + 1e-8);
+        assert(h && h->bitscore >= 22 && h->bitscore <= 0.88 * found->bitscore + 1e-8);
         assert(hit(1, t) && hit(1, t)->bitscore == h->bitscore);
-        assert(std::ranges::find(one.seeds[0], t) != one.seeds[0].end());
     }
-    assert(!hit(0, unrelated) && hit(2, unrelated) && !hit(2, decoys));
-    assert(one.seeds[0].size() == 6 && one.seeds[1].empty());
-
-    // The reverse cap applies across query chunks. Keep the first 40
-    // fragments below byte saturation so the last match outranks them.
-    queries.resize(2001);
-    weak.resize(queries.size(), 0);
-    Sequence fragment(query.begin(), query.begin() + 80);
-    const auto& center_profile = one.profiles[one.mapping[center]];
-    assert(reference_msv(center_profile, fragment.data(), fragment.size()) <
-           reference_msv(center_profile, family[0].data(), len));
-    for (uint32_t i = 0; i < queries.size(); ++i) {
-        auto& q = queries[i];
-        q.id = i;
-        q.name = "batch" + std::to_string(i);
-        q.seq = i == 2000 ? family[0] : i < 40 ? fragment : Sequence{AA_X};
-        q.eff_len = q.seq.size();
+    assert(!hit(0, unrelated) && hit(2, unrelated) && one[2].size() == 2);
+    assert(one[3].empty()); // Same query sequence, no original evidence.
+    assert(hit(5, center) && hit(5, center)->bitscore > seed.bitscore);
+    assert(hit(6, center) && hit(6, center)->bitscore == seed.bitscore);
+    assert(one[5].size() == 405 && one[6].size() == 401);
+    assert(one[7].size() == 5 && !hit(7, decoys));
+    assert(one[4].size() == 1 && one[4][0].bitscore == original[4][0].bitscore);
+    for (size_t q = 8; q < repeat_start; ++q) {
+        assert(one[q].size() == 1 && one[q][0].t_global_id == original[q][0].t_global_id &&
+               one[q][0].bitscore == original[q][0].bitscore);
     }
-    auto batched = reverse(4);
-    auto matched = [&](const auto& row) {
-        return std::ranges::any_of(row, [&](const auto& h) { return h.t_global_id == center; });
-    };
-    assert(std::ranges::count_if(batched.hits, matched) == 40 && matched(batched.hits.back()));
+    for (size_t q = repeat_start; q < queries.size(); ++q) {
+        assert(one[q].size() == one[2].size());
+        for (const auto& h : one[2]) {
+            const auto* copy = hit(q, h.t_global_id);
+            assert(copy && copy->bitscore == h.bitscore && copy->evalue == h.evalue);
+        }
+    }
 
     std::string text;
     for (uint32_t t = 0; t < db.count; ++t)
@@ -776,7 +873,7 @@ static void test_cluster() {
     assert(output == run_fasta(input, fasta, 4));
     for (uint32_t t = decoys; t <= center; ++t)
         assert(output.contains("weak\t" + db.names[t] + "\t"));
-    std::printf("Cluster 20%% query, 40%% family, 5/5 propagated, no cross-domain transfer, identical TSV\n");
+    std::printf("20%% query, 40%% family, 5/5 propagated, no decoy or cross-domain additions, identical TSV\n");
 }
 
 static void test_search_modes() {
@@ -828,7 +925,24 @@ static void benchmark(bool msv) {
     TargetChunk db;
     db.seq_data.reserve(size_t(nt) * tlen);
     for (int t = 0; t < nt; ++t) append(db, background(rng, tlen));
+    // Place a 25%, 30% or 35% match for each query across the whole scan.
+    if (!msv) {
+        auto substitutions = substitution_model();
+        std::vector<int> order(qlen);
+        std::iota(order.begin(), order.end(), 0);
+        for (int q = 0; q < nq; ++q) {
+            auto plant = profiles[q].seq;
+            for (auto& aa : plant) aa &= AA_CODE_MASK;
+            std::shuffle(order.begin(), order.end(), rng);
+            for (int i = qlen * (25 + 5 * (q % 3)) / 100; i < qlen; ++i) {
+                auto& aa = plant[order[i]];
+                aa = substitutions[aa](rng);
+            }
+            std::copy(plant.begin(), plant.end(), db.seq_data.begin() + db.offsets[q * (nt / nq)]);
+        }
+    }
     mask_chunk(db);
+    double slowest = 0;
     for (int iter = 0; iter < (msv ? 1 : 2); ++iter) {
         PrefilterOptions opts{8, iter, iter == 0 ? 4500 : 6000, msv, msv};
         QueryIndex index;
@@ -844,8 +958,20 @@ static void benchmark(bool msv) {
                     msv ? "MSV" : "5-mer", iter, nq, nt, qlen, tlen,
                     std::chrono::duration<double>(built - start).count(), sec, count);
         if (msv) std::printf("%.1f GCUPS\n", double(nq) * nt * qlen * tlen / sec / 1e9);
-        else std::printf("%.1f M residues/s\n", db.seq_data.size() / sec / 1e6);
+        else {
+            int recalled = 0;
+            for (int q = 0; q < nq; ++q) {
+                recalled += std::ranges::any_of(hits[q], [&](const Candidate& c) {
+                    return c.local_t_id == uint32_t(q * (nt / nq)) && c.best_diag == 0;
+                });
+            }
+            std::printf("%.1f M residues/s, recall %d/%d\n", db.seq_data.size() / sec / 1e6, recalled, nq);
+            slowest = std::max(slowest, sec);
+            assert(recalled * 100 >= 98 * nq);
+        }
+        std::fflush(stdout);
     }
+    assert(slowest <= 35.0);
 }
 
 int main(int argc, char** argv) {
@@ -860,7 +986,8 @@ int main(int argc, char** argv) {
     test_xdrop_speed();
     test_msv_reference();
     test_msv_plants();
-    test_cluster();
+    test_global_forward();
+    test_enrich_top_targets();
     test_search_modes();
     if (bench) {
         benchmark(true);
