@@ -174,8 +174,9 @@ static void append(TargetChunk& chunk, const Sequence& seq) {
 using Results = std::vector<std::vector<Candidate>>;
 
 static Results search(const std::vector<QueryProfile>& profiles, const TargetChunk& db,
-                      bool sensitive, int threads, int cap, bool msv = false, int iteration = 0) {
-    PrefilterOptions opts{threads, iteration, cap, sensitive, msv};
+                      bool sensitive, int threads, int cap, bool msv = false, int iteration = 0,
+                      bool compact = false) {
+    PrefilterOptions opts{threads, iteration, cap, sensitive, msv, compact};
     QueryIndex index;
     index.build(profiles, opts);
     Results result;
@@ -191,6 +192,53 @@ static Results search(const std::vector<QueryProfile>& profiles, const TargetChu
         }));
     }
     return result;
+}
+
+static void test_compact_index() {
+    // One seed per query. A score at the floor must pass, one less must fail.
+    for (int span : {5, 7}) {
+        Sequence seq(span, 0);
+        TargetChunk db;
+        append(db, seq);
+        auto p = init_blosum_profile({0, "", seq, span});
+        std::fill(p.pssm.begin(), p.pssm.end(), -20);
+        for (int i = 0; i < span; ++i) p.pssm[21 * i] = 0;
+        for (int iter : {0, 1, 2}) {
+            p.pssm[0] = (17 - iter) * PSSM_SCALE;
+            assert(search({p}, db, false, 1, 1, false, iter, true)[0].size() == 1);
+            --p.pssm[0];
+            assert(search({p}, db, false, 1, 1, false, iter, true)[0].empty());
+            assert(search({p}, db, false, 1, 1, false, iter)[0].size() == 1);
+        }
+    }
+    // Equal-scoring words with distinct reduced-alphabet suffixes fill the heap.
+    TargetChunk db;
+    auto letters = encode("ARNDCQGHILFPSW");
+    for (auto a : letters)
+        for (auto b : letters) append(db, {0, 0, 0, a, b});
+    auto p = init_blosum_profile({0, "", Sequence(5, 0), 5});
+    std::fill(p.pssm.begin(), p.pssm.begin() + 3 * 21, -20);
+    for (int i = 0; i < 3; ++i) p.pssm[21 * i] = 6 * PSSM_SCALE;
+    std::fill(p.pssm.begin() + 3 * 21, p.pssm.end(), 0);
+    for (int iter : {0, 1}) {
+        assert(search({p}, db, false, 1, 100, false, iter)[0].size() == (iter ? 50u : 42u));
+        assert(search({p}, db, false, 4, 100, false, iter, true)[0].size() == (iter ? 40u : 32u));
+    }
+    // The spaced word scores 30, but its skipped columns count in extension.
+    Sequence seq(308, AA_X);
+    std::fill_n(seq.begin(), 7, 0);
+    TargetChunk long_db;
+    append(long_db, seq);
+    auto long_p = init_blosum_profile({0, "", seq, 7});
+    for (int i : {0, 1, 2, 4, 6}) long_p.pssm[21 * i] = 6 * PSSM_SCALE;
+    long_p.pssm[21 * 5] = 0;
+    for (int iter : {0, 1}) {
+        long_p.pssm[21 * 3] = ((iter ? 22 : 24) - 30) * PSSM_SCALE;
+        assert(search({long_p}, long_db, false, 1, 1, false, iter, true)[0].size() == 1);
+        --long_p.pssm[21 * 3];
+        assert(search({long_p}, long_db, false, 1, 1, false, iter, true)[0].empty());
+        assert(search({long_p}, long_db, false, 1, 1, false, iter)[0].size() == 1);
+    }
 }
 
 static void test_diagonals() {
@@ -800,14 +848,14 @@ static void test_enrich_top_targets() {
     auto profiles = initial_profiles(queries, 1);
     profiles[4].has_profile = true;
     Hits original(queries.size());
-    // Only the chimera is a known match. The other five family members
-    // and the unrelated domain can appear only via a qualifying edge.
+    // Isolate reverse propagation before the extra database scan. Only the
+    // chimera is known, so other domains need a qualifying edge.
     Hit seed{center, db.names[center], 1e5, 10};
     original[0] = original[2] = original[7] = {seed};
     original[1] = {{center, db.names[center], 1e-300, 2000}};
     original[4] = {{0, db.names[0], 1e5, 10}};
     for (int q : {5, 6}) {
-        for (uint32_t t = 0; t < (q == 5 ? 399u : 400u); ++t)
+        for (uint32_t t = 0; t < (q == 5 ? 499u : 500u); ++t)
             original[q].push_back({t, db.names[t], 1e-300, 2000});
         original[q].push_back(seed);
     }
@@ -816,7 +864,7 @@ static void test_enrich_top_targets() {
     for (size_t q = repeat_start; q < queries.size(); ++q) original[q] = {seed};
     auto enrich = [&](int threads) {
         Hits hits = original;
-        enrich_top_targets(queries, profiles, db, stats, SearchOptions{threads}, hits);
+        score_target_profiles(queries, profiles, db, stats, SearchOptions{threads}, hits);
         return hits;
     };
     auto one = enrich(1), four = enrich(4);
@@ -850,7 +898,7 @@ static void test_enrich_top_targets() {
     assert(one[3].empty()); // Same query sequence, no original evidence.
     assert(hit(5, center) && hit(5, center)->bitscore > seed.bitscore);
     assert(hit(6, center) && hit(6, center)->bitscore == seed.bitscore);
-    assert(one[5].size() == 405 && one[6].size() == 401);
+    assert(one[5].size() == 505 && one[6].size() == 501);
     assert(one[7].size() == 5 && !hit(7, decoys));
     assert(one[4].size() == 1 && one[4][0].bitscore == original[4][0].bitscore);
     for (size_t q = 8; q < repeat_start; ++q) {
@@ -874,6 +922,100 @@ static void test_enrich_top_targets() {
     for (uint32_t t = decoys; t <= center; ++t)
         assert(output.contains("weak\t" + db.names[t] + "\t"));
     std::printf("20%% query, 40%% family, 5/5 propagated, no decoy or cross-domain additions, identical TSV\n");
+}
+
+static void test_profile_feedback() {
+    constexpr int len = 150;
+    auto substitutions = substitution_model();
+    for (int seed : {955, 1935}) {
+        // Each block has two 40% links. Only four columns match all four
+        // sequences. The other four query/T3 matches are outside both links.
+        std::mt19937 rng(seed);
+        auto query = background(rng, len);
+        Sequence t1(len), t2(len), t3(len);
+        for (int i = 0; i < len; ++i) {
+            const int k = i % 50;
+            const auto a = query[i];
+            auto b = substitutions[a](rng);
+            auto c = substitutions[a](rng);
+            while (c == b) c = substitutions[a](rng);
+            auto d = substitutions[a](rng);
+            while (d == b || d == c) d = substitutions[a](rng);
+            t1[i] = k < 10 ? a : b;
+            t2[i] = k < 10 ? a : k < 20 ? b : k < 36 ? c : d;
+            t3[i] = k < 4 || (k >= 40 && k < 44) ? a : c;
+        }
+        auto identity = [](const Sequence& a, const Sequence& b) {
+            return std::inner_product(a.begin(), a.end(), b.begin(), 0, std::plus<>(), std::equal_to<>())
+                   * 100 / len;
+        };
+        assert(identity(query, t1) == 20 && identity(query, t3) == 16);
+        assert(identity(t1, t2) == 40 && identity(t2, t3) == 40);
+        TargetChunk db;
+        append_sequence(db, "T1", t1);
+        append_sequence(db, "T2", t2);
+        append_sequence(db, "T3", t3);
+        for (int i = 0; i < 1000; ++i) append(db, background(rng, 160));
+        mask_chunk(db);
+        DbStats stats{db.count, db.seq_data.size()};
+        std::vector<QuerySeq> targets{db_query(db, 0)};
+        auto tp = initial_profiles(targets, 1);
+        std::vector<Hit> direct;
+        std::vector<ProfileAlign> traces;
+        score_chunk_candidates(tp[0], targets[0], db, {{0, 1}, {0, 2}}, stats,
+                               false, true, 2e-3, 2e-3, direct, traces);
+        assert(traces.size() == 1 && traces[0].t_global_id == 1);
+        auto edges = profile_neighbors(targets, tp, db, stats, 1);
+        if (seed == 955) {
+            // The second target pass alone can recruit T3 in this family.
+            assert(edges[0].size() == 2 && edges[0][0].member != edges[0][1].member);
+            assert(std::ranges::any_of(edges[0], [](auto e) { return e.member == 2 && e.evalue <= 1e-4; }));
+            assert(*std::max_element(tp[0].neff.begin(), tp[0].neff.end()) > 2);
+            continue;
+        }
+        // Here T3 has no propagation edge. It must be found by the new query scan.
+        assert(edges[0].size() == 1 && edges[0][0].member == 1);
+        std::vector<QuerySeq> queries{{0, "unseeded", query, len}, {1, "weak", query, len}};
+        auto profiles = initial_profiles(queries, 1);
+        score_chunk_candidates(profiles[1], queries[1], db, {{1, 0}, {1, 2}}, stats,
+                               false, true, 1e2, 1e2, direct, traces);
+        assert(direct.size() == 2);
+        assert(std::ranges::all_of(direct, [](const Hit& h) { return h.evalue > 1e-2; }));
+        Hits input(queries.size());
+        for (auto& h : direct) if (h.t_global_id == 0) input[1].push_back(h);
+        assert(input[1].size() == 1 && input[1][0].evalue > 0.05);
+        auto feedback = [&](int threads) {
+            auto p = profiles;
+            auto hits = input;
+            Alignments last_aligns(queries.size());
+            enrich_top_targets(queries, p, db, stats, SearchOptions{threads}, hits, last_aligns);
+            assert(hits[0].empty() && !p[0].has_profile);
+            assert(p[1].has_profile && p[1].pssm != profiles[1].pssm);
+            auto seed_trace = std::ranges::find(last_aligns[1], 0, &ProfileAlign::t_global_id);
+            assert(seed_trace != last_aligns[1].end() && seed_trace->evalue <= 1e-2);
+            assert(seed_trace->bitscore == input[1][0].bitscore && seed_trace->cbs_adj == input[1][0].cbs_adj);
+            assert(std::is_sorted(hits[1].begin(), hits[1].end(), hit_order));
+            std::unordered_set<uint64_t> seen;
+            for (auto& h : hits[1]) {
+                assert(seen.insert(h.t_global_id).second);
+                if (h.t_global_id == 2) assert(h.evalue <= 1e-3 && h.raw_score > 0);
+                if (h.t_global_id >= 3) assert(h.evalue > 1e-2);
+            }
+            assert(seen.contains(2));
+            return std::pair{std::move(p[1].pssm), std::move(hits[1])};
+        };
+        auto [p1, one] = feedback(1);
+        auto [p4, four] = feedback(4);
+        assert(p1 == p4 && one.size() == four.size());
+        for (size_t i = 0; i < one.size(); ++i) {
+            const auto& a = one[i];
+            const auto& b = four[i];
+            assert(a.t_global_id == b.t_global_id && a.bitscore == b.bitscore &&
+                   a.evalue == b.evalue && a.cbs_adj == b.cbs_adj && a.raw_score == b.raw_score &&
+                   a.q_beg == b.q_beg && a.q_end == b.q_end && a.t_beg == b.t_beg && a.t_end == b.t_end);
+        }
+        std::printf("Two-hop 20%%/16%% query recovered T3 only by feedback, identical at 1 and 4 threads\n");
+    }
 }
 
 static void test_search_modes() {
@@ -943,8 +1085,8 @@ static void benchmark(bool msv) {
     }
     mask_chunk(db);
     double slowest = 0;
-    for (int iter = 0; iter < (msv ? 1 : 2); ++iter) {
-        PrefilterOptions opts{8, iter, iter == 0 ? 4500 : 6000, msv, msv};
+    auto scan = [&](int iter, bool compact) {
+        PrefilterOptions opts{8, iter, iter == 0 ? 4500 : 6000, msv, msv, compact};
         QueryIndex index;
         Results hits;
         auto start = Clock::now();
@@ -955,7 +1097,7 @@ static void benchmark(bool msv) {
         size_t count = 0;
         for (auto& list : hits) count += list.size();
         std::printf("%s iter %d, %d x %d (%d x %d aa), 8 threads, build %.3f s, scan %.3f s, %zu hits, ",
-                    msv ? "MSV" : "5-mer", iter, nq, nt, qlen, tlen,
+                    msv ? "MSV" : compact ? "compact 5-mer" : "5-mer", iter, nq, nt, qlen, tlen,
                     std::chrono::duration<double>(built - start).count(), sec, count);
         if (msv) std::printf("%.1f GCUPS\n", double(nq) * nt * qlen * tlen / sec / 1e9);
         else {
@@ -967,9 +1109,19 @@ static void benchmark(bool msv) {
             }
             std::printf("%.1f M residues/s, recall %d/%d\n", db.seq_data.size() / sec / 1e6, recalled, nq);
             slowest = std::max(slowest, sec);
-            assert(recalled * 100 >= 98 * nq);
+            assert(recalled * 100 >= (compact ? 97 : 98) * nq);
         }
         std::fflush(stdout);
+        return sec;
+    };
+    for (int iter = 0; iter < (msv ? 1 : 2); ++iter) {
+        const double standard = scan(iter, false);
+        if (!msv) {
+            const double compact = scan(iter, true);
+            std::printf("Compact index speedup iter %d: %.2fx\n", iter, standard / compact);
+            std::fflush(stdout);
+            assert(compact < standard);
+        }
     }
     assert(slowest <= 35.0);
 }
@@ -979,6 +1131,7 @@ int main(int argc, char** argv) {
     test_mask();
     double mask_speed = test_composition();
     test_stream();
+    test_compact_index();
     test_diagonals();
     test_plants(true);
     test_plants(false);
@@ -987,6 +1140,7 @@ int main(int argc, char** argv) {
     test_msv_reference();
     test_msv_plants();
     test_global_forward();
+    test_profile_feedback();
     test_enrich_top_targets();
     test_search_modes();
     if (bench) {

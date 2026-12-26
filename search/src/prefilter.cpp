@@ -110,12 +110,22 @@ struct Seed {
 };
 
 template<int Span>
-void make_seeds(const QueryProfile& prof, uint32_t base, int iteration,
+void make_seeds(const QueryProfile& prof, uint32_t base, const PrefilterOptions& opts,
                 std::vector<Seed>& dest) {
-    int floor = Span == 3 ? (iteration || prof.len < 90 ? 10 : 11) : (iteration ? 14 : 15);
-    int single = (Span == 3 ? 19 : 30) * PSSM_SCALE;
+    const int iteration = opts.iteration;
+    const int single = (Span == 3 ? 19 : 30) * PSSM_SCALE;
     Neighborhood<Span> neighbors;
-    neighbors.capacity = Span == 3 ? 80 : (iteration ? 50 : 42);
+    int floor;
+    if constexpr (Span == 3) {
+        floor = iteration || prof.len < 90 ? 10 : 11;
+        neighbors.capacity = 80;
+    } else if (opts.compact_index) {
+        floor = iteration == 0 ? 17 : (iteration == 1 ? 16 : 15);
+        neighbors.capacity = iteration == 0 ? 32 : 40;
+    } else {
+        floor = iteration ? 14 : 15;
+        neighbors.capacity = iteration ? 50 : 42;
+    }
     dest.reserve(size_t(prof.len) * (Span == 3 ? 24 : neighbors.capacity));
     std::vector<Column<Span>> columns(prof.len);
     int valid = 0;
@@ -177,7 +187,7 @@ struct Block {
                 sites[base[q] + i] = {q, i};
                 if (prof.seq[i] < AA_X) letters[base[q] + padding + i] = prof.seq[i];
             }
-            make_seeds<Span>(prof, base[q], opts.iteration, seeds[q]);
+            make_seeds<Span>(prof, base[q], opts, seeds[q]);
         }
         constexpr unsigned buckets = Span == 3 ? 8000 : 537824;
         offsets.resize(buckets + 1);
@@ -430,7 +440,8 @@ struct Scanner {
         auto [score, covered] = detail::ungapped(prof, clean.data() + padding, len, pos, j, block.span);
         int length_term = std::min(prof.len, len) / 28;
         int minimum = opts.high_sensitivity ? std::min(22, 13 + length_term)
-                                            : std::min(opts.iteration == 0 ? 22 : 20, 13 + length_term);
+                    : opts.compact_index ? std::min(opts.iteration == 0 ? 24 : 22, 14 + length_term)
+                                         : std::min(opts.iteration == 0 ? 22 : 20, 13 + length_term);
         if (score < minimum * PSSM_SCALE) return covered;
         auto& b = best[q];
         if (b.visit != tid) {
@@ -489,6 +500,15 @@ struct Scanner {
             if (++valid < Span) continue;
             int j = i + 1 - Span;
             uint32_t code = seed_code<Span>(target + j);
+            // Fetch the next compact postings while processing this word.
+            // The current span is valid and the padded tail is AA_X.
+            if constexpr (Span == 7) {
+                if (opts.compact_index && target[i + 1] < AA_X && target[i + 2] < AA_X) {
+                    const auto next = seed_code<Span>(target + j + 2);
+                    for (size_t k = offsets[next]; k < offsets[next + 1]; k += 64 / sizeof(*entries))
+                        __builtin_prefetch(entries + k, 0, 1);
+                }
+            }
             uint32_t now = clock + j;
             const auto* end = entries + offsets[code + 1];
             for (auto* hit = entries + offsets[code]; hit != end; ++hit) {

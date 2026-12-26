@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
 #include <omp.h>
 #include <stdexcept>
 #include <string_view>
@@ -18,6 +19,7 @@ constexpr size_t max_alignments = 2500;
 constexpr size_t kGlobalFwdCap = 1000;
 using Hits = std::vector<std::vector<Hit>>;
 using Alignments = std::vector<std::vector<ProfileAlign>>;
+using Candidates = std::vector<std::vector<Candidate>>;
 
 void sanitize(Hit& h) {
     if (!std::isfinite(h.evalue) || h.evalue < 0) h.evalue = 1e30;
@@ -37,19 +39,21 @@ bool alignment_order(const ProfileAlign& a, const ProfileAlign& b) {
     return a.t_global_id < b.t_global_id;
 }
 
+template<class T, class Id, class Compare>
+void keep_best_by_id(std::vector<T>& row, Id T::*id, Compare better) {
+    std::sort(row.begin(), row.end(), [&](const T& a, const T& b) {
+        if (a.*id != b.*id) return a.*id < b.*id;
+        return better(a, b);
+    });
+    row.erase(std::ranges::unique(row, {}, id).begin(), row.end());
+}
+
 // Global IDs belong to disjoint chunks. Resolve repeated IDs within the
 // incoming chunk before merging with the already sorted prefix.
 template<class T, class Compare>
 void merge_top(std::vector<T>& kept, std::vector<T>& incoming, size_t cap, Compare better) {
     if (incoming.empty()) return;
-    std::sort(incoming.begin(), incoming.end(), [&](const T& a, const T& b) {
-        if (a.t_global_id != b.t_global_id) return a.t_global_id < b.t_global_id;
-        return better(a, b);
-    });
-    auto unique = std::unique(incoming.begin(), incoming.end(), [](const T& a, const T& b) {
-        return a.t_global_id == b.t_global_id;
-    });
-    incoming.erase(unique, incoming.end());
+    keep_best_by_id(incoming, &T::t_global_id, better);
     std::sort(incoming.begin(), incoming.end(), better);
     std::vector<T> merged;
     merged.reserve(std::min(cap, kept.size() + incoming.size()));
@@ -203,41 +207,74 @@ double domain_overlap(const Hit& rev, const DbEdge& e) {
 
 using Neighbors = std::vector<std::vector<DbEdge>>;
 
+Candidates scan_profiles(const std::vector<QueryProfile>& profiles, const TargetChunk& db,
+                         PrefilterOptions pre) {
+    QueryIndex index;
+    Candidates candidates;
+    index.build(profiles, pre);
+    index.search_chunk(db, profiles, pre, candidates);
+    return candidates;
+}
+
 Neighbors profile_neighbors(const std::vector<QuerySeq>& targets, std::vector<QueryProfile>& t_profiles,
                             const TargetChunk& db, DbStats stats, int threads) {
-    std::vector<std::vector<Candidate>> t_cands;
-    {
-        PrefilterOptions pre{threads, 0, 250, false, false};
-        QueryIndex index;
-        index.build(t_profiles, pre);
-        index.search_chunk(db, t_profiles, pre, t_cands);
-    }
     Neighbors edges(targets.size());
-    #pragma omp parallel for num_threads(threads) schedule(dynamic)
-    for (size_t i = 0; i < targets.size(); ++i) {
-        std::vector<Hit> t_hits;
-        std::vector<ProfileAlign> t_aligns;
-        score_chunk_candidates(t_profiles[i], targets[i], db, t_cands[i], stats,
-                               false, true, 2e-3, 2e-3, t_hits, t_aligns);
-        auto usable = [&](const auto& a) {
-            return db.names[a.t_global_id] != targets[i].name && a.cbs_adj <= 0.25 * a.bitscore;
-        };
-        std::erase_if(t_aligns, [&](const auto& a) { return !usable(a); });
-        if (t_aligns.empty()) continue;
-        t_profiles[i] = build_next_profile(targets[i], t_profiles[i], t_aligns);
-        if (!t_profiles[i].has_profile) continue;
-        for (const auto& h : t_hits) {
-            if (h.evalue <= 1e-4 && usable(h))
-                edges[i].push_back({uint32_t(h.t_global_id), float(h.bitscore), h.evalue,
-                                    h.q_beg, h.q_end, h.t_beg, h.t_end});
+    Alignments previous(targets.size());
+    for (int pass : {0, 1}) {
+        // The index numbers its inputs densely. Keep the original target IDs
+        // alongside them and move the matrices to avoid duplicating the index input.
+        std::vector<uint32_t> active;
+        std::vector<QueryProfile> batch;
+        for (uint32_t i = 0; i < targets.size(); ++i) {
+            if (pass && !t_profiles[i].has_profile) continue;
+            active.push_back(i);
+            batch.push_back(std::move(t_profiles[i]));
+        }
+        if (active.empty()) break;
+        auto candidates = scan_profiles(batch, db, {threads, pass, 250, false, false, pass == 1});
+        const double cutoff = pass ? 1e-3 : 2e-3;
+        #pragma omp parallel for num_threads(threads) schedule(dynamic)
+        for (size_t k = 0; k < active.size(); ++k) {
+            const uint32_t i = active[k];
+            auto& profile = t_profiles[i];
+            profile = std::move(batch[k]);
+            std::vector<Hit> found;
+            std::vector<ProfileAlign> aligns;
+            score_chunk_candidates(profile, targets[i], db, candidates[k], stats,
+                                   false, true, cutoff, cutoff, found, aligns);
+            auto usable = [&](const auto& a) {
+                return db.names[a.t_global_id] != targets[i].name && a.cbs_adj <= 0.25 * a.bitscore;
+            };
+            std::erase_if(aligns, [&](const auto& a) { return !usable(a); });
+            if (pass) {
+                std::ranges::move(previous[i], std::back_inserter(aligns));
+                keep_best_by_id(aligns, &ProfileAlign::t_global_id, alignment_order);
+            }
+            if (!aligns.empty()) profile = build_next_profile(targets[i], profile, aligns);
+            if (!profile.has_profile) continue;
+            if (!pass) previous[i] = std::move(aligns);
+            for (const auto& h : found) {
+                if (h.evalue <= 1e-4 && usable(h))
+                    edges[i].push_back({uint32_t(h.t_global_id), float(h.bitscore), h.evalue,
+                                        h.q_beg, h.q_end, h.t_beg, h.t_end});
+            }
+            if (pass) keep_best_by_id(edges[i], &DbEdge::member, [](const DbEdge& a, const DbEdge& b) {
+                return a.bitscore > b.bitscore;
+            });
         }
     }
     return edges;
 }
 
-void enrich_top_targets(const std::vector<QuerySeq>& queries, const std::vector<QueryProfile>& profiles,
-                        const TargetChunk& db, DbStats stats, const SearchOptions& opts, Hits& hits) {
-    constexpr size_t budget = 18'000;
+struct TargetProfiles {
+    std::vector<QueryProfile> profiles;
+    std::vector<int> mapping;
+};
+
+TargetProfiles score_target_profiles(const std::vector<QuerySeq>& queries,
+                                     const std::vector<QueryProfile>& profiles, const TargetChunk& db,
+                                     DbStats stats, const SearchOptions& opts, Hits& hits) {
+    constexpr size_t budget = 24'000;
     std::vector<uint32_t> ids;
     std::vector<int> mapping(db.count, -1);
     for (size_t rank = 0; rank < 200 && ids.size() < budget; ++rank) {
@@ -250,7 +287,7 @@ void enrich_top_targets(const std::vector<QuerySeq>& queries, const std::vector<
             if (ids.size() == budget) break;
         }
     }
-    if (ids.empty()) return;
+    if (ids.empty()) return {};
     std::vector<QuerySeq> targets(ids.size());
     for (size_t i = 0; i < ids.size(); ++i) {
         targets[i] = db_query(db, ids[i]);
@@ -266,7 +303,7 @@ void enrich_top_targets(const std::vector<QuerySeq>& queries, const std::vector<
     std::vector<std::vector<Candidate>> rev_cands(ids.size());
     for (uint32_t q = 0; q < queries.size(); ++q) {
         append_sequence(qchunk, queries[q].name, queries[q].seq);
-        for (size_t rank = 0; rank < std::min<size_t>(400, hits[q].size()); ++rank) {
+        for (size_t rank = 0; rank < std::min<size_t>(500, hits[q].size()); ++rank) {
             int ti = mapping[hits[q][rank].t_global_id];
             if (ti >= 0) rev_cands[ti].push_back({uint32_t(ti), q, 100, 0});
         }
@@ -279,7 +316,7 @@ void enrich_top_targets(const std::vector<QuerySeq>& queries, const std::vector<
                                           stats, 1e-3, opts.evalue_report);
     }
 
-    // Group by query in selection order. Only the original top 400 can
+    // Group by query in selection order. Only the original top 500 can
     // supply a reverse score, so new neighbors never propagate in turn.
     std::vector<std::vector<std::pair<uint32_t, const Hit*>>> by_query(queries.size());
     for (uint32_t i = 0; i < ids.size(); ++i)
@@ -329,6 +366,75 @@ void enrich_top_targets(const std::vector<QuerySeq>& queries, const std::vector<
     }
     rescore_profile_profile(profiles, t_profiles, mapping, stats, opts.threads, hits);
     for (auto& row : hits) std::sort(row.begin(), row.end(), hit_order);
+    return {std::move(t_profiles), std::move(mapping)};
+}
+
+void enrich_top_targets(const std::vector<QuerySeq>& queries, std::vector<QueryProfile>& profiles,
+                        const TargetChunk& db, DbStats stats, const SearchOptions& opts,
+                        Hits& hits, Alignments& last_aligns) {
+    auto [t_profiles, mapping] = score_target_profiles(queries, profiles, db, stats, opts, hits);
+    constexpr double inclusion = 1e-2;
+    std::vector<uint32_t> awakened;
+    for (uint32_t q = 0; q < queries.size(); ++q) {
+        size_t confident = 0;
+        for (const auto& h : hits[q]) {
+            if (h.evalue > inclusion) break;
+            if (h.target_name != queries[q].name) ++confident;
+        }
+        if (!confident) continue;
+        const size_t previous = std::count_if(last_aligns[q].begin(), last_aligns[q].end(),
+            [](const ProfileAlign& a) { return a.evalue <= inclusion; });
+        if (!profiles[q].has_profile || confident >= previous + 2) awakened.push_back(q);
+    }
+    if (awakened.empty()) return;
+
+    std::vector<QueryProfile> aw_profiles(awakened.size());
+    #pragma omp parallel for num_threads(opts.threads) schedule(dynamic)
+    for (size_t k = 0; k < awakened.size(); ++k) {
+        const uint32_t q = awakened[k];
+        std::vector<Candidate> seeds;
+        std::unordered_map<uint64_t, double> enriched;
+        for (const auto& h : hits[q]) {
+            if (h.evalue > inclusion || seeds.size() == 250) break;
+            if (h.target_name == queries[q].name) continue;
+            seeds.push_back({q, uint32_t(h.t_global_id)});
+            enriched.emplace(h.t_global_id, h.evalue);
+        }
+        std::vector<Hit> ignored;
+        std::vector<ProfileAlign> traced;
+        score_chunk_candidates(profiles[q], queries[q], db, seeds, stats, false, true,
+                               1e2, 1e2, ignored, traced);
+        // Borrow only the enriched confidence. Bias and bits come from the
+        // actual trace so profile selection can still reject biased matches.
+        for (auto& a : traced) a.evalue = std::min(a.evalue, enriched.at(a.t_global_id));
+        auto& merged = last_aligns[q];
+        std::ranges::move(traced, std::back_inserter(merged));
+        keep_best_by_id(merged, &ProfileAlign::t_global_id, alignment_order);
+        aw_profiles[k] = build_next_profile(queries[q], profiles[q], merged);
+    }
+
+    auto candidates = scan_profiles(aw_profiles, db, {opts.threads, 4, 5000, true, true, false});
+    Hits aw_hits(awakened.size());
+    #pragma omp parallel for num_threads(opts.threads) schedule(dynamic)
+    for (size_t k = 0; k < awakened.size(); ++k) {
+        const uint32_t q = awakened[k];
+        auto& row = aw_hits[k];
+        std::vector<ProfileAlign> ignored;
+        score_chunk_candidates(aw_profiles[k], queries[q], db, candidates[k], stats, true,
+                               false, inclusion, opts.evalue_report, row, ignored);
+        std::erase_if(row, [&](const Hit& h) { return h.target_name == queries[q].name; });
+        for (auto& h : row) sanitize(h);
+        std::ranges::move(hits[q], std::back_inserter(row));
+        keep_best_by_id(row, &Hit::t_global_id, hit_order);
+        std::sort(row.begin(), row.end(), hit_order);
+        if (row.size() > size_t(opts.max_hits)) row.resize(opts.max_hits);
+    }
+    rescore_profile_profile(aw_profiles, t_profiles, mapping, stats, opts.threads, aw_hits);
+    for (size_t k = 0; k < awakened.size(); ++k) {
+        std::sort(aw_hits[k].begin(), aw_hits[k].end(), hit_order);
+        profiles[awakened[k]] = std::move(aw_profiles[k]);
+        hits[awakened[k]] = std::move(aw_hits[k]);
+    }
 }
 
 void write_hits(const char* path, const std::vector<QuerySeq>& queries, Hits& hits) {
@@ -364,6 +470,7 @@ void run(const char* query_path, const char* db_path, const char* out_path, cons
     for (const auto& q : queries) total_q_aa += q.seq.size();
     const bool use_msv = stats.n_seqs <= 300'000 &&
                          stats.total_res <= 12'000'000'000'000ULL / std::max<uint64_t>(1, total_q_aa);
+    const bool compact = !use_msv && stats.n_seqs > 2'000'000;
     const bool sensitive = use_msv || uint64_t(queries.size()) * stats.n_seqs <= 600'000'000ULL;
     TargetChunk chunk;
     const bool resident = use_msv && stream.next_chunk(chunk) && chunk.count == stats.n_seqs;
@@ -371,22 +478,23 @@ void run(const char* query_path, const char* db_path, const char* out_path, cons
     const bool all_vs_all = !mapping.empty();
     const bool enrich = resident && !all_vs_all && chunk.count <= 200'000 &&
                         stats.total_res <= 100'000'000;
-    const int iterations = use_msv || stats.n_seqs <= 2'000'000 ? 4 : 3;
+    const int iterations = compact ? 3 : 4;
     auto profiles = initial_profiles(queries, threads);
     Hits hits(queries.size());
+    Alignments last_aligns;
     for (int iter = 0; iter < iterations; ++iter) {
         const bool last = iter + 1 == iterations;
         const bool collect = !last || all_vs_all || enrich;
         const int msv_cap = all_vs_all
             ? std::min(last ? 800 : 500, std::max(400, int(stats.n_seqs / 18)))
             : (last ? 6000 : 4500);
-        const int seed_cap = stats.n_seqs <= 2'000'000 ? (last ? 6000 : 4500)
-                           : stats.n_seqs <= 8'000'000 ? (last ? 3500 : 2500)
-                                                      : (last ? 2000 : 1400);
+        const int seed_cap = !compact ? (last ? 6000 : 4500)
+                           : stats.n_seqs <= 8'000'000 ? (last ? 3200 : 2200)
+                                                      : (last ? 1800 : (iter == 0 ? 1200 : 1400));
         const int cap = use_msv ? msv_cap : seed_cap;
         const double e_inc = use_msv ? (iter < 2 ? 0.03 : 0.01) : (iter == 0 ? 1e-3 : 5e-4);
         const double e_rep = last ? opts.evalue_report : e_inc;
-        PrefilterOptions pre{threads, iter, cap, sensitive, use_msv};
+        PrefilterOptions pre{threads, iter, cap, sensitive, use_msv, compact};
         QueryIndex index;
         index.build(profiles, pre);
         if (!resident) stream.reset();
@@ -425,11 +533,12 @@ void run(const char* query_path, const char* db_path, const char* out_path, cons
             for (size_t q = 0; q < queries.size(); ++q)
                 profiles[q] = build_next_profile(queries[q], profiles[q], aligns[q]);
         }
+        if (last && enrich) last_aligns = std::move(aligns);
     }
     if (all_vs_all)
         rescore_profile_profile(profiles, profiles, mapping, stats, threads, hits);
     else if (enrich)
-        enrich_top_targets(queries, profiles, chunk, stats, opts, hits);
+        enrich_top_targets(queries, profiles, chunk, stats, opts, hits, last_aligns);
     write_hits(out_path, queries, hits);
 }
 
