@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <bit>
 #include <climits>
+#include <cmath>
+#ifdef __AVX2__
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include <stdexcept>
 #include <utility>
@@ -11,7 +14,7 @@
 namespace crestsearch {
 namespace {
 
-constexpr unsigned distance_limit = 45;
+constexpr unsigned distance_limit = 56;
 constexpr uint32_t strong = 1u << 31;
 // A, RK, N, D, C, QE, G, H, IV, LM, FY, P, ST, W.
 constexpr uint8_t group[AA_ALPHA] = {0,1,2,3,4,5,5,6,7,8,9,1,9,10,11,12,12,13,10,8};
@@ -64,10 +67,9 @@ struct Word {
 // score tightens the suffix bound. Equal-score ties follow traversal order.
 template<int Span>
 struct Neighborhood {
-    static constexpr int capacity = Span == 3 ? 80 : 30;
-    Word words[capacity];
+    Word words[Span == 3 ? 80 : 44];
     int suffix[weight<Span> + 1]{};
-    int floor, count;
+    int capacity, floor, count;
 
     template<int I = 0>
     void enumerate(const Column<Span>* cols, unsigned prefix = 0, int sum = 0) {
@@ -99,16 +101,14 @@ struct Seed {
 };
 
 template<int Span>
-void make_seeds(const QueryProfile& prof, uint32_t base, int iteration, size_t query_count,
+void make_seeds(const QueryProfile& prof, uint32_t base, int iteration,
                 std::vector<Seed>& dest) {
-    // Broad neighborhoods on short queries and small batches. Raise the
-    // floor on long queries when many unrelated words share each bucket.
-    int floor = Span == 3 ? (query_count < 256 || prof.len < 90 ? 10 : 13) : 19;
-    if (iteration && prof.has_profile) --floor;
+    int floor = Span == 3 ? (iteration || prof.len < 90 ? 10 : 11) : (iteration ? 15 : 17);
     int single = (Span == 3 ? 19 : 30) * PSSM_SCALE;
-    dest.reserve(size_t(prof.len) * (Span == 3 ? 24 : 30));
-    std::vector<Column<Span>> columns(prof.len);
     Neighborhood<Span> neighbors;
+    neighbors.capacity = Span == 3 ? 80 : (iteration ? 44 : 36);
+    dest.reserve(size_t(prof.len) * (Span == 3 ? 24 : neighbors.capacity));
+    std::vector<Column<Span>> columns(prof.len);
     int valid = 0;
     for (int i = 0; i < prof.len; ++i) {
         if (prof.seq[i] >= AA_X) {
@@ -137,7 +137,7 @@ struct Site {
     int pos;
 };
 
-// Leave 45 unused slots between adjacent queries. For a seed at (i,j),
+// Leave distance_limit unused slots between queries. For a seed at (i,j),
 // (base + i - j) indexes the diagonal. Within the double-hit window no
 // two queries can collide, even when the circular table wraps.
 struct Block {
@@ -168,7 +168,7 @@ struct Block {
                 sites[base[q] + i] = {q, i};
                 if (prof.seq[i] < AA_X) letters[base[q] + 16 + i] = prof.seq[i];
             }
-            make_seeds<Span>(prof, base[q], opts.iteration, profiles.size(), seeds[q]);
+            make_seeds<Span>(prof, base[q], opts.iteration, seeds[q]);
         }
         constexpr unsigned buckets = Span == 3 ? 8000 : 537824;
         offsets.resize(buckets + 1);
@@ -225,6 +225,126 @@ bool better(const Candidate& a, const Candidate& b) {
 
 using Lists = std::vector<std::vector<Candidate>>;
 
+constexpr int msv_bias = 8;
+
+int length_penalty(int len) {
+    return std::lround(2.0 * std::log2(std::max(16, len)));
+}
+
+#ifdef __AVX2__
+struct Stripe { __m256i v; };
+
+int byte_max(__m256i v) {
+    auto x = _mm_max_epu8(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    x = _mm_max_epu8(x, _mm_srli_si128(x, 8));
+    x = _mm_max_epu8(x, _mm_srli_si128(x, 4));
+    x = _mm_max_epu8(x, _mm_srli_si128(x, 2));
+    x = _mm_max_epu8(x, _mm_srli_si128(x, 1));
+    return _mm_extract_epi8(x, 0);
+}
+#else
+struct Stripe { uint8_t v; };
+#endif
+
+struct MsvProfile {
+    static constexpr int rows = AA_X + 1;
+    static constexpr int lanes = sizeof(Stripe);
+    int seg;
+    std::vector<Stripe> table, dp;
+    const Stripe* row[256]{};
+
+    explicit MsvProfile(const QueryProfile& p)
+        : seg(std::max(1, (p.len + lanes - 1) / lanes)), table(2 * rows * seg), dp(seg) {
+        for (int a = 0; a < rows; ++a) {
+            auto* plain = table.data() + a * seg;
+            auto* masked = plain + rows * seg;
+            row[a] = plain;
+            row[a | MASK_BIT] = masked;
+            for (int i = 0; i < p.len; ++i) {
+                int s = p.pssm_row(i)[a];
+                s = std::clamp((s + (s < 0 ? -1 : 1)) / PSSM_SCALE, -msv_bias, 20);
+                const int stripe = i % seg, lane = i / seg;
+                reinterpret_cast<uint8_t*>(&plain[stripe].v)[lane] = s + msv_bias;
+                reinterpret_cast<uint8_t*>(&masked[stripe].v)[lane] = std::min(0, s) + msv_bias;
+            }
+        }
+    }
+
+    int score(const uint8_t* seq, int len, int jump_cost) {
+        std::fill(dp.begin(), dp.end(), Stripe{});
+        int best = 0;
+#ifdef __AVX2__
+        const auto bias = _mm256_set1_epi8(msv_bias);
+        auto subtract = bias, vmax = bias;
+        for (int j = 0; j < len; ++j) {
+            const auto* scores = row[seq[j]];
+            auto last = dp[seg - 1].v;
+            auto diag = _mm256_alignr_epi8(last, _mm256_permute2x128_si256(last, last, 0x08), 15);
+            auto cmax = _mm256_setzero_si256();
+            // Store D - jump_base + bias, where jump_base = max(0, best - cost).
+            // Subtracting bias plus the change in base with saturation computes
+            // max(diagonal, new_base) - new_base. Even a +20 emission fits, so
+            // bias never steals the last eight scores from the 0..255 range.
+            #pragma GCC unroll 4
+            for (int i = 0; i < seg; ++i) {
+                auto value = _mm256_add_epi8(_mm256_subs_epu8(diag, subtract), scores[i].v);
+                diag = dp[i].v;
+                dp[i].v = value;
+                cmax = _mm256_max_epu8(cmax, value);
+            }
+            subtract = bias;
+            auto gain = _mm256_subs_epu8(cmax, vmax);
+            if (_mm256_testz_si256(gain, gain)) continue;
+            int old = best;
+            best += byte_max(gain);
+            if (best >= 255) return 255;
+            if (best > jump_cost)
+                subtract = _mm256_set1_epi8(msv_bias + best - std::max(jump_cost, old));
+            vmax = _mm256_set1_epi8(msv_bias + std::min(jump_cost, best));
+        }
+#else
+        for (int j = 0; j < len; ++j) {
+            const auto* scores = row[seq[j]];
+            int jump = std::max(0, best - jump_cost);
+            for (int i = seg - 1; i >= 0; --i) {
+                int diag = i ? dp[i - 1].v : 0;
+                int value = std::max(diag, jump) + scores[i].v - msv_bias;
+                if (value >= 255) return 255;
+                dp[i].v = std::max(0, value);
+                best = std::max(best, value);
+            }
+        }
+#endif
+        return best;
+    }
+};
+
+void search_msv(const TargetChunk& chunk, const std::vector<QueryProfile>& profiles,
+                const PrefilterOptions& opts, Lists& out) {
+    std::vector<int> penalty(chunk.count);
+    for (uint32_t t = 0; t < chunk.count; ++t)
+        penalty[t] = length_penalty(chunk.seq_len(t));
+    const size_t cap = std::min<uint32_t>(chunk.count, opts.max_cands_per_query);
+    #pragma omp parallel for num_threads(opts.threads) schedule(dynamic, 1)
+    for (uint32_t q = 0; q < profiles.size(); ++q) {
+        MsvProfile msv(profiles[q]);
+        const int query_penalty = length_penalty(profiles[q].len);
+        std::vector<Candidate> candidates(chunk.count);
+        for (uint32_t t = 0; t < chunk.count; ++t) {
+            // Use 22 half-bits at 128 x 128 cells. Charge an extra bit
+            // per doubling of the search space to avoid chaining noise.
+            const int jump = 22 + std::max(0, query_penalty + penalty[t] - 28);
+            int score = msv.score(chunk.seq_ptr(t), chunk.seq_len(t), jump);
+            int rank = score == 255 ? 510 : 2 * score - penalty[t];
+            candidates[t] = {q, t, int16_t(rank), 0};
+        }
+        if (cap < chunk.count)
+            std::nth_element(candidates.begin(), candidates.begin() + cap, candidates.end(), better);
+        out[q].assign(candidates.begin(), candidates.begin() + cap);
+        std::sort(out[q].begin(), out[q].end(), better);
+    }
+}
+
 struct Best {
     uint32_t visit = UINT32_MAX;
     int score = 0, diag = 0;
@@ -250,7 +370,9 @@ struct Scanner {
         int diag = j - pos;
         const auto& prof = profiles[block.queries[q]];
         int score = ungapped(prof, clean.data() + 16, len, diag);
-        int minimum = std::min(opts.high_sensitivity ? 33 : 38, 18 + std::min(prof.len, len) / 12);
+        int length_term = std::min(prof.len, len) / 28;
+        int minimum = opts.high_sensitivity ? std::min(22, 13 + length_term)
+                                            : std::min(opts.iteration == 0 ? 25 : 23, 15 + length_term);
         if (score < minimum * PSSM_SCALE) return;
         auto& b = best[q];
         if (b.visit != tid) {
@@ -293,6 +415,10 @@ struct Scanner {
         auto target = clean.data() + 16;
         for (int i = 0; i < len; ++i) target[i] = std::min(AA_X, seq[i]);
         const uint32_t mask = last.size() - 1;
+        auto* stamps = last.data();
+        const auto* offsets = block.offsets.data();
+        const auto* entries = block.entries.data();
+        const auto* letters = block.letters.data() + 2;
         int valid = 0;
         for (int i = 0; i < len; ++i) {
             if (target[i] == AA_X) {
@@ -307,23 +433,24 @@ struct Scanner {
                 code = code * alphabet<Span> + (Span == 3 ? aa : group[aa]);
             }
             uint32_t now = clock + j;
-            for (uint32_t h = block.offsets[code]; h < block.offsets[code + 1]; ++h) {
-                uint32_t entry = block.entries[h];
-                auto& stamp = last[(entry - j) & mask];
+            const auto* end = entries + offsets[code + 1];
+            for (auto* hit = entries + offsets[code]; hit != end; ++hit) {
+                uint32_t entry = *hit;
+                auto& stamp = stamps[(entry - j) & mask];
                 uint32_t prev = stamp;
                 uint32_t delta = now - (prev & ~strong);
-                // Keep the earlier hit until the next independent word.
-                if (!(entry & strong)) {
-                    if (delta < Span) continue;
-                    if (delta > distance_limit &&
-                        !supported<Span>(block.letters.data() + entry + 2, clean.data() + j + 2)) {
+                if (delta > distance_limit) [[likely]] {
+                    if (!(entry & strong) && !supported<Span>(letters + entry, target + j - 14)) [[likely]] {
                         stamp = now;
                         continue;
                     }
-                }
-                if (delta <= distance_limit && (prev & strong)) {
-                    stamp = now | strong;
-                    continue;
+                } else {
+                    // Keep the earlier hit until the next independent word.
+                    if (delta < Span && !(entry & strong)) continue;
+                    if (prev & strong) {
+                        stamp = now | strong;
+                        continue;
+                    }
                 }
                 stamp = now | strong;
                 extend(entry & ~strong, j, tid, len);
@@ -396,6 +523,10 @@ QueryIndex& QueryIndex::operator=(QueryIndex&& other) noexcept {
 }
 
 void QueryIndex::build(const std::vector<QueryProfile>& profiles, const PrefilterOptions& opts) {
+    if (opts.use_msv) {
+        delete std::exchange(impl_, nullptr);
+        return;
+    }
     if (!impl_) impl_ = new Impl;
     impl_->blocks.clear();
     if (opts.high_sensitivity) {
@@ -411,6 +542,7 @@ void QueryIndex::search_chunk(const TargetChunk& chunk, const std::vector<QueryP
     out.clear();
     out.resize(profiles.size());
     if (opts.max_cands_per_query <= 0 || !chunk.count) return;
+    if (opts.use_msv) return search_msv(chunk, profiles, opts, out);
     for (const auto& block : impl_->blocks) {
         if (block.entries.empty()) continue;
         if (block.span == 3) search_block<3>(block, chunk, profiles.data(), opts, out);

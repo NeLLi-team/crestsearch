@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <numeric>
 #include <random>
@@ -21,7 +22,10 @@ QueryProfile crestsearch::init_blosum_profile(const QuerySeq& q) {
     p.len = static_cast<int>(q.seq.size());
     p.eff_len = q.eff_len;
     for (auto aa : p.seq) {
-        for (auto score : BLOSUM62[aa & AA_CODE_MASK]) p.pssm.push_back(score * PSSM_SCALE);
+        for (auto score : BLOSUM62[aa & AA_CODE_MASK]) {
+            int s = score * PSSM_SCALE;
+            p.pssm.push_back((aa & MASK_BIT) && s > 0 ? s / 2 : s);
+        }
     }
     return p;
 }
@@ -51,7 +55,21 @@ static void test_mask() {
     }
     auto globular = encode("MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG");
     soft_mask_sequence(globular);
-    assert(masked(globular) < globular.size() / 5);
+    assert(masked(globular) * 100 < globular.size() * 6);
+    // No 12-residue window triggers. The first 30-mer has H = 2.628,
+    // the second H = 3.156 but 17 E/K residues. The control has 16.
+    for (auto letters : {"QNEQNSKQNKNDQEQPQEKNEQPDDNKDDE", "FEKEAKGEERHEQEPMLKDIKKECNEKKEK"}) {
+        auto tract = encode(letters);
+        soft_mask_sequence(tract);
+        assert(masked(tract) == tract.size());
+    }
+    auto control = encode("EKKESGNQKKMEKECKLHEEDFPEKAIKRE");
+    soft_mask_sequence(control);
+    assert(masked(control) == 0);
+    // H = 2.748, 2.628, 2.766. Only the middle window triggers.
+    auto extended = encode("RQNEQNSKQNKNDQEQPQEKNEQPDDNKDDEL");
+    soft_mask_sequence(extended);
+    assert(masked(extended) == extended.size());
     auto short_seq = encode("AAAEACPAEQAE");
     soft_mask_sequence(short_seq);
     assert(masked(short_seq) == short_seq.size());
@@ -149,8 +167,8 @@ static void append(TargetChunk& chunk, const Sequence& seq) {
 using Results = std::vector<std::vector<Candidate>>;
 
 static Results search(const std::vector<QueryProfile>& profiles, const TargetChunk& db,
-                      bool sensitive, int threads, int cap) {
-    PrefilterOptions opts{threads, 0, cap, sensitive};
+                      bool sensitive, int threads, int cap, bool msv = false, int iteration = 0) {
+    PrefilterOptions opts{threads, iteration, cap, sensitive, msv};
     QueryIndex index;
     index.build(profiles, opts);
     Results result;
@@ -225,46 +243,51 @@ static void test_diagonals() {
     assert(result[1].size() == 2 && result[1][0].best_diag == 2 && result[1][1].best_diag == 0);
 }
 
-static void test_plants() {
+static Sequence background(std::mt19937& rng, int len) {
+    static std::discrete_distribution<int> draw(BG_FREQ.begin(), BG_FREQ.end());
+    Sequence seq(len);
+    for (auto& aa : seq) aa = draw(rng);
+    return seq;
+}
+
+static void mask_chunk(TargetChunk& db) {
+    for (uint32_t t = 0; t < db.count; ++t)
+        soft_mask_span(db.seq_data.data() + db.offsets[t], db.seq_len(t));
+}
+
+static void test_plants(bool remote) {
     constexpr int length = 300, n_queries = 16, per_query = 15, decoys = 10000;
     std::mt19937 rng(1731);
     std::discrete_distribution<int> draw(BG_FREQ.begin(), BG_FREQ.end());
-    auto random_seq = [&](int len) {
-        Sequence seq(len);
-        for (auto& aa : seq) aa = draw(rng);
-        return seq;
-    };
     std::vector<QueryProfile> profiles;
     TargetChunk db;
-    for (int i = 0; i < decoys; ++i) append(db, random_seq(length));
+    for (int i = 0; i < decoys; ++i) append(db, background(rng, length));
     for (unsigned q = 0; q < n_queries; ++q) {
-        auto original = random_seq(length);
+        auto original = background(rng, length);
         auto query = original;
         soft_mask_sequence(query);
         profiles.push_back(init_blosum_profile({q, "query", query, length}));
         std::vector<int> order(length);
         std::iota(order.begin(), order.end(), 0);
         for (int j = 0; j < per_query; ++j) {
-            const int same = length * (25 + 5 * (j % 3)) / 100;
+            const int identity = remote ? 22 + 4 * (j % 3) : 25 + 5 * (j % 3);
+            const int same = length * identity / 100;
             std::shuffle(order.begin(), order.end(), rng);
             auto plant = original;
             for (int k = same; k < length; ++k) {
                 auto& aa = plant[order[k]];
                 do { aa = draw(rng); } while (aa == original[order[k]]);
             }
-            auto target = random_seq(j);
+            auto target = background(rng, j);
             target.reserve(j + length);
             target.insert(target.end(), plant.begin(), plant.end());
             append(db, target);
         }
     }
-    auto start = Clock::now();
-    for (unsigned t = 0; t < db.count; ++t)
-        soft_mask_span(db.seq_data.data() + db.offsets[t], db.seq_len(t));
-    const double sec = std::chrono::duration<double>(Clock::now() - start).count();
-    std::printf("Single-core mask %.1f MB/s\n", db.seq_data.size() / sec / 1e6);
+    mask_chunk(db);
     for (bool mode : {true, false}) {
-        start = Clock::now();
+        if (remote && mode) continue;
+        auto start = Clock::now();
         auto one = search(profiles, db, mode, 1, 128);
         auto four = search(profiles, db, mode, 4, 128);
         int recalled = 0;
@@ -280,22 +303,259 @@ static void test_plants() {
                 assert(a.best_diag == b.best_diag);
                 auto first = static_cast<unsigned>(decoys + q * per_query);
                 if (a.local_t_id >= first && a.local_t_id < first + per_query) {
-                    assert(a.best_diag == static_cast<int>(a.local_t_id - first));
-                    ++recalled;
+                    // Count a hit only if the planted diagonal was recovered.
+                    bool correct = a.best_diag == static_cast<int>(a.local_t_id - first);
+                    if (!remote) assert(correct);
+                    recalled += correct;
                 }
             }
         }
         const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-        std::printf("%s recall %d/%d, 1 + 4 threads %.3f s\n", mode ? "3-mer" : "5-mer",
-                    recalled, n_queries * per_query, elapsed);
+        std::printf("%s %s recall %d/%d, 1 + 4 threads %.3f s\n", mode ? "3-mer" : "5-mer",
+                    remote ? "22/26/30%" : "25/30/35%", recalled, n_queries * per_query, elapsed);
         std::fflush(stdout);
-        assert(recalled * 10 > n_queries * per_query * 9);
+        if (remote) assert(recalled > 187);  // v1, same seed and cap
+        else assert(recalled * 10 > n_queries * per_query * 9);
     }
 }
 
-int main() {
+static double test_composition() {
+    std::mt19937 rng(3617);
+    auto letters = encode("QQQNNNEEDDKKPPS");
+    size_t n = 0, covered = 0;
+    for (int len = 40; len <= 100; ++len) {
+        auto seq = background(rng, len + 120);
+        for (int i = 60; i < 60 + len; ++i) seq[i] = letters[rng() % letters.size()];
+        soft_mask_sequence(seq);
+        n += len;
+        covered += masked(Sequence(seq.begin() + 60, seq.end() - 60));
+    }
+    TargetChunk db;
+    for (int i = 0; i < 16000; ++i) append(db, background(rng, 360));
+    std::array<double, 3> times;
+    for (auto& seconds : times) {
+        for (auto& aa : db.seq_data) aa &= AA_CODE_MASK;
+        auto start = Clock::now();
+        mask_chunk(db);
+        seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    }
+    std::sort(times.begin(), times.end());
+    const double speed = db.seq_data.size() / times[1] / 1e6;
+    const double fraction = double(masked(db.seq_data)) / db.seq_data.size();
+    std::printf("Biased masked %.2f%%, background %.2f%%, single core %.1f MB/s\n",
+                100.0 * covered / n, 100 * fraction, speed);
+    assert(covered * 100 > 85 * n && fraction < 0.06);
+    return speed;
+}
+
+static int length_penalty(int len) {
+    return std::lround(2 * std::log2(std::max(16, len)));
+}
+
+// Independent, unstriped DP in signed integers. All cells in a target
+// column must see the same best score from the preceding columns.
+static int reference_msv(const QueryProfile& p, const uint8_t* seq, int len) {
+    std::vector<int> dp(p.len + 1);
+    int cost = std::max(22, length_penalty(p.len) + length_penalty(len) - 6);
+    int best = 0;
+    for (int j = 0; j < len; ++j) {
+        const int jump = std::max(0, best - cost);
+        for (int i = p.len - 1; i >= 0; --i) {
+            int s = std::lround(double(p.pssm_row(i)[seq[j] & AA_CODE_MASK]) / PSSM_SCALE);
+            s = std::clamp(s, -8, (seq[j] & MASK_BIT) ? 0 : 20);
+            dp[i + 1] = std::clamp(std::max(dp[i], jump) + s, 0, 255);
+            best = std::max(best, dp[i + 1]);
+        }
+    }
+    return best;
+}
+
+static void test_msv_reference() {
+    // Two 44-point segments separated by four masked residues. The second
+    // can restart at query position zero with 44 - 22 points carried over.
+    auto segment = init_blosum_profile({0, "", encode("WWWW"), 4});
+    TargetChunk pair;
+    append(pair, encode("WWWWWWWWWWWW"));
+    for (int i = 4; i < 8; ++i) pair.seq_data[i] |= MASK_BIT;
+    auto chained = search({segment}, pair, true, 1, 1, true);
+    assert(chained[0].size() == 1 && chained[0][0].ungapped_score == 2 * 66 - 8);
+
+    std::mt19937 rng(193);
+    TargetChunk db;
+    db.start_global_id = 745;
+    append(db, {});
+    append(db, Sequence(80, MASK_BIT | 17));
+    append(db, Sequence(80, 17));
+    for (int len : {1, 14, 16, 31, 32, 33, 64, 65, 252, 511}) {
+        auto seq = background(rng, len);
+        for (auto& aa : seq) {
+            if (rng() % 11 == 0) aa = AA_X;
+            if (rng() % 4 == 0) aa |= MASK_BIT;
+        }
+        append(db, seq);
+    }
+    std::vector<QueryProfile> profiles;
+    for (int len : {0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 289, 320, 453, 2087}) {
+        auto seq = background(rng, len);
+        auto p = init_blosum_profile({uint32_t(profiles.size()), "", seq, len});
+        for (auto& s : p.pssm) s = (rng() % 41) ? s + int(rng() % 3) - 1 : int(rng() % 128) - 80;
+        profiles.push_back(std::move(p));
+        append(db, seq);
+    }
+    // Scores around the point where adding an 8-unit bias could overflow.
+    for (int score : {246, 247, 248, 254, 255, 256}) {
+        auto p = init_blosum_profile({uint32_t(profiles.size()), "", Sequence(13, 17), 13});
+        for (int i = 0; i < 13; ++i) p.pssm[i * 21 + 17] = (i < 12 ? 20 : score - 240) * 2;
+        profiles.push_back(std::move(p));
+    }
+    auto all = search(profiles, db, false, 1, db.count, true);
+    auto top = search(profiles, db, true, 4, 7, true);
+    for (size_t q = 0; q < profiles.size(); ++q) {
+        assert(all[q].size() == db.count && top[q].size() == 7);
+        std::vector<bool> seen(db.count);
+        for (size_t i = 0; i < all[q].size(); ++i) {
+            const auto& c = all[q][i];
+            auto t = c.local_t_id;
+            assert(c.q_id == q && t < db.count && !seen[t] && c.best_diag == 0);
+            seen[t] = true;
+            int raw = reference_msv(profiles[q], db.seq_ptr(t), db.seq_len(t));
+            int expected = raw == 255 ? 510 : 2 * raw - length_penalty(db.seq_len(t));
+            assert(c.ungapped_score == expected);
+            if (i < top[q].size()) {
+                const auto& b = top[q][i];
+                assert(c.q_id == b.q_id && t == b.local_t_id &&
+                       c.ungapped_score == b.ungapped_score && c.best_diag == b.best_diag);
+            }
+        }
+    }
+}
+
+static void test_msv_plants() {
+    constexpr int queries = 8, plants = 20, random = 10000, biased = 500, cap = 670;
+    std::mt19937 rng(7861);
+    TargetChunk db;
+    for (int i = 0; i < random; ++i) {
+        int len = i < 2500 ? 2000 : (i < 5000 ? 100 + rng() % 301 : 100 + rng() % 1901);
+        append(db, background(rng, len));
+    }
+    auto letters = encode("QQNNEDKPSS");
+    for (int i = 0; i < biased; ++i) {
+        auto seq = background(rng, 500);
+        for (int j = 40; j < 460; ++j) seq[j] = letters[rng() % letters.size()];
+        append(db, seq);
+    }
+    // Draw substitutions from a background-weighted substitution matrix,
+    // excluding self. Insert three gaps of 5 aa, with 63/315 matches.
+    std::array<std::discrete_distribution<int>, AA_ALPHA> substitutions;
+    for (int a = 0; a < AA_ALPHA; ++a) {
+        std::array<double, AA_ALPHA> weights{};
+        for (int b = 0; b < AA_ALPHA; ++b)
+            if (b != a) weights[b] = BG_FREQ[b] * std::exp(B62_LAMBDA_UNGAPPED * BLOSUM62[a][b]);
+        substitutions[a] = std::discrete_distribution<int>(weights.begin(), weights.end());
+    }
+    std::vector<QueryProfile> profiles;
+    for (unsigned q = 0; q < queries; ++q) {
+        auto seq = background(rng, 300);
+        std::array<int, 300> order;
+        std::iota(order.begin(), order.end(), 0);
+        for (int i = 0; i < plants; ++i) {
+            std::shuffle(order.begin(), order.end(), rng);
+            auto plant = seq;
+            for (int pos = 63; pos < 300; ++pos)
+                plant[order[pos]] = substitutions[seq[order[pos]]](rng);
+            for (int pos : {225, 150, 75}) {
+                auto gap = background(rng, 5);
+                plant.insert(plant.begin() + pos, gap.begin(), gap.end());
+            }
+            append(db, plant);
+        }
+        soft_mask_sequence(seq);
+        profiles.push_back(init_blosum_profile({q, "", seq, 300}));
+    }
+    mask_chunk(db);
+    auto start = Clock::now();
+    auto all = search(profiles, db, true, 8, db.count, true);
+    double sec = std::chrono::duration<double>(Clock::now() - start).count();
+    auto one = search(profiles, db, true, 1, cap, true);
+    auto four = search(profiles, db, true, 4, cap, true);
+    int recalled = 0, peak = 0, saturated = 0;
+    double short_sum = 0, long_sum = 0;
+    for (int q = 0; q < queries; ++q) {
+        assert(all[q].size() == db.count && one[q].size() == cap && four[q].size() == cap);
+        for (size_t i = 0; i < all[q].size(); ++i) {
+            auto c = all[q][i];
+            auto t = c.local_t_id;
+            if (t < random) {
+                if (t < 2500) long_sum += c.ungapped_score;
+                else if (t < 5000) short_sum += c.ungapped_score;
+                if (c.ungapped_score == 510) ++saturated;
+                else peak = std::max(peak, (c.ungapped_score + length_penalty(db.seq_len(t))) / 2);
+            }
+            if (i >= cap) continue;
+            unsigned first = random + biased + q * plants;
+            recalled += t >= first && t < first + plants;
+            for (auto b : {one[q][i], four[q][i]})
+                assert(c.q_id == b.q_id && t == b.local_t_id &&
+                       c.ungapped_score == b.ungapped_score && c.best_diag == b.best_diag);
+        }
+    }
+    std::printf("MSV top %d, 20%% gapped %d/%d, random peak %d, saturated %d/%d, 8 cores %.1f GCUPS\n",
+                cap, recalled, queries * plants, peak, saturated, random * queries,
+                300.0 * queries * db.seq_data.size() / sec / 1e9);
+    double drift = (long_sum - short_sum) / (2500 * queries);
+    std::printf("Mean adjusted score increase, 100-400 to 2000 aa: %.2f\n", drift);
+    assert(saturated == 0 && drift < 15 && recalled * 100 > 98 * queries * plants);
+}
+
+static void benchmark(bool msv) {
+    const int nq = msv ? 64 : 1000, nt = msv ? 94000 : 100000;
+    const int qlen = msv ? 290 : 360, tlen = 360;
+    std::mt19937 rng(6729);
+    std::vector<QueryProfile> profiles;
+    for (int q = 0; q < nq; ++q) {
+        auto seq = background(rng, qlen);
+        soft_mask_sequence(seq);
+        profiles.push_back(init_blosum_profile({uint32_t(q), "", seq, qlen}));
+    }
+    TargetChunk db;
+    db.seq_data.reserve(size_t(nt) * tlen);
+    for (int t = 0; t < nt; ++t) append(db, background(rng, tlen));
+    mask_chunk(db);
+    for (int iter = 0; iter < (msv ? 1 : 2); ++iter) {
+        PrefilterOptions opts{8, iter, 6000, msv, msv};
+        QueryIndex index;
+        Results hits;
+        auto start = Clock::now();
+        index.build(profiles, opts);
+        auto built = Clock::now();
+        index.search_chunk(db, profiles, opts, hits);
+        double sec = std::chrono::duration<double>(Clock::now() - built).count();
+        size_t count = 0;
+        for (auto& list : hits) count += list.size();
+        std::printf("%s iter %d, %d x %d (%d x %d aa), 8 threads, build %.3f s, scan %.3f s, %zu hits, ",
+                    msv ? "MSV" : "5-mer", iter, nq, nt, qlen, tlen,
+                    std::chrono::duration<double>(built - start).count(), sec, count);
+        if (msv) std::printf("%.1f GCUPS\n", double(nq) * nt * qlen * tlen / sec / 1e9);
+        else std::printf("%.1f s per 1M projected\n", sec * 1e6 / nt);
+    }
+}
+
+int main(int argc, char** argv) {
+    bool bench = argc == 2 && std::string_view(argv[1]) == "--bench";
     test_mask();
+    double mask_speed = test_composition();
     test_stream();
     test_diagonals();
-    test_plants();
+    test_plants(true);
+    test_plants(false);
+    test_msv_reference();
+    test_msv_plants();
+    if (bench) {
+        benchmark(true);
+        benchmark(false);
+        if (mask_speed < 200) {
+            std::fprintf(stderr, "Single-core masking below 200 MB/s\n");
+            return 1;
+        }
+    }
 }

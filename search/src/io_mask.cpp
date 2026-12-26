@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#ifdef __AVX2__
 #include <immintrin.h>
+#endif
 #include <stdexcept>
 #include <system_error>
 #include <sys/stat.h>
@@ -20,10 +22,20 @@ void mark(uint8_t* seq, int begin, int end) {
     for (int i = begin; i < end; ++i) seq[i] |= MASK_BIT;
 }
 
+bool dominant_pair(const int* counts) {
+    int first = 0, second = 0;
+    for (int a = 0; a < AA_ALPHA; ++a) {
+        int n = counts[a];
+        second = std::max(second, std::min(n, first));
+        first = std::max(first, n);
+    }
+    return first + second >= 17;
+}
+
 // H = log2(W) - sum(n * log2(n)) / W. Tabulate the change on adding
 // one residue, so the sliding window needs no logs or floating point work.
+template<int w>
 void mask_entropy(uint8_t* seq, int len) {
-    constexpr int w = 12;
     if (len < w) return;
     constexpr int scale = 100000;
     static const auto delta = [] {
@@ -36,19 +48,25 @@ void mask_entropy(uint8_t* seq, int len) {
         }
         return d;
     }();
-    const int trigger = std::lround(scale * w * (std::log2(w) - 2.2));
-    const int extend = std::lround(scale * w * (std::log2(w) - 2.5));
-    uint8_t counts[32]{};
+    const int trigger = std::lround(scale * w * (std::log2(w) - (w == 12 ? 2.2 : 2.65)));
+    const int extend = std::lround(scale * w * (std::log2(w) - (w == 12 ? 2.5 : 2.95)));
+    // A 9+8 split with all remaining letters distinct minimizes the sum
+    // for a dominant pair. Avoid scanning counts for ordinary windows.
+    const int pair_min = std::lround(scale * 9 * std::log2(9)) + scale * 8 * 3;
+    int counts[32]{};
     int sum = 0;
     for (int i = 0; i < w; ++i) sum += delta[++counts[seq[i] & AA_CODE_MASK]];
     int start = 0;
     bool active = false;
     for (int i = w;; ++i) {
-        if (sum < extend) {
+        bool pair = false;
+        if (w == 30 && sum >= pair_min) [[unlikely]]
+            pair = sum < trigger && dominant_pair(counts);
+        if (sum < extend && !pair) {
             if (active) mark(seq, start, i - 1);
             start = i - w + 1;
             active = false;
-        } else if (sum >= trigger) {
+        } else if (sum >= trigger || pair) {
             active = true;
         }
         if (i == len) break;
@@ -56,6 +74,10 @@ void mask_entropy(uint8_t* seq, int len) {
         sum += delta[++counts[seq[i] & AA_CODE_MASK]];
     }
     if (active) mark(seq, start, len);
+}
+
+void mask_composition_w30(uint8_t* seq, int len) {
+    mask_entropy<30>(seq, len);
 }
 
 constexpr int window = 16;
@@ -204,7 +226,8 @@ void parse(const char* data, size_t size, int threads, TargetChunk& out) {
 }  // namespace
 
 void soft_mask_span(uint8_t* seq, int len) {
-    mask_entropy(seq, len);
+    mask_entropy<12>(seq, len);
+    mask_composition_w30(seq, len);
     mask_repeats(seq, len);
 }
 

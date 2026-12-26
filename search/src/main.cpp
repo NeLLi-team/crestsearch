@@ -14,7 +14,7 @@
 namespace crestsearch {
 namespace {
 
-constexpr size_t max_alignments = 500;
+constexpr size_t max_alignments = 2500;
 using Hits = std::vector<std::vector<Hit>>;
 using Alignments = std::vector<std::vector<ProfileAlign>>;
 
@@ -99,17 +99,18 @@ void rescore_small(const std::vector<QuerySeq>& queries, const std::vector<Query
     }
     if (db.count > 200000 || stats.total_res > 100000000) return;
 
-    // Enrich only the union of the leading hits. Keep the cutoff independent
-    // of scheduling and machine speed.
+    // Visit one rank across all queries before spending budget on the next.
     std::fill(mapping.begin(), mapping.end(), -1);
     std::vector<uint32_t> ids;
-    for (const auto& list : hits) {
-        for (size_t i = 0; i < std::min<size_t>(120, list.size()); ++i) {
-            auto id = list[i].t_global_id;
+    constexpr size_t budget = 6000;
+    for (size_t rank = 0; rank < 40 && ids.size() < budget; ++rank) {
+        for (const auto& list : hits) {
+            if (rank >= list.size()) continue;
+            auto id = list[rank].t_global_id;
             if (mapping[id] >= 0) continue;
-            if (ids.size() == 12000) return;
             mapping[id] = ids.size();
             ids.push_back(id);
+            if (ids.size() == budget) break;
         }
     }
     if (ids.empty()) return;
@@ -126,7 +127,7 @@ void rescore_small(const std::vector<QuerySeq>& queries, const std::vector<Query
     auto t_profiles = initial_profiles(targets, opts.threads);
     std::vector<std::vector<Candidate>> candidates;
     {
-        PrefilterOptions pre{opts.threads, 0, 600, false};
+        PrefilterOptions pre{opts.threads, 0, 500, false, false};
         QueryIndex index;
         index.build(t_profiles, pre);
         index.search_chunk(db, t_profiles, pre, candidates);
@@ -175,22 +176,26 @@ void run(const char* query_path, const char* db_path, const char* out_path, int 
     auto queries = load_queries(query_path, threads);
     TargetStream stream(db_path, opts.chunk_bytes, threads);
     auto stats = stream.scan_stats();
-    bool sensitive = uint64_t(queries.size()) * stats.n_seqs <= 600000000ULL;
-    int iterations = stats.n_seqs <= 7000000 ? 3 : 2;
-    int cap = sensitive ? 6000 : (stats.n_seqs > 10000000 ? 1500 : 3000);
-    bool can_rescore = stats.n_seqs <= 250000;
+    uint64_t total_q_aa = 0;
+    for (const auto& q : queries) total_q_aa += q.seq.size();
+    const uint64_t total_cells = total_q_aa * stats.total_res;
+    const bool use_msv = total_cells <= 12'000'000'000'000ULL && stats.n_seqs <= 300'000;
+    const bool sensitive = use_msv || uint64_t(queries.size()) * stats.n_seqs <= 600'000'000ULL;
+    constexpr int iterations = 3;
+    const int seed_cap = stats.n_seqs <= 2'000'000 ? 6000 : (stats.n_seqs <= 8'000'000 ? 3500 : 2000);
+    const bool can_rescore = stats.n_seqs <= 250'000;
     auto profiles = initial_profiles(queries, threads);
     TargetChunk chunk;
-    Hits hits;
+    Hits hits(queries.size());
     for (int iter = 0; iter < iterations; ++iter) {
         const bool last = iter + 1 == iterations;
         const bool collect = !last || can_rescore;
-        PrefilterOptions pre{threads, iter, cap, sensitive};
+        const int cap = use_msv ? (last ? 8000 : 6000) : seed_cap;
+        const double e_inc = iter == 0 && stats.n_seqs <= 300'000 ? 1e-2 : opts.evalue_include;
+        PrefilterOptions pre{threads, iter, cap, sensitive, use_msv};
         QueryIndex index;
         index.build(profiles, pre);
         stream.reset();
-        hits.clear();
-        hits.resize(queries.size());
         Alignments aligns(queries.size());
         std::vector<std::vector<Candidate>> candidates;
         while (stream.next_chunk(chunk)) {
@@ -201,11 +206,13 @@ void run(const char* query_path, const char* db_path, const char* out_path, int 
                 std::vector<Hit> found;
                 std::vector<ProfileAlign> traces;
                 score_chunk_candidates(profiles[q], queries[q], chunk, candidates[q], stats,
-                                       last, collect, opts.evalue_include, opts.evalue_report,
+                                       last, collect, e_inc, opts.evalue_report,
                                        found, traces);
-                std::erase_if(found, [&](const Hit& h) { return h.target_name == queries[q].name; });
-                for (auto& h : found) sanitize(h);
-                merge_top(hits[q], found, opts.max_hits, hit_order);
+                if (last) {
+                    std::erase_if(found, [&](const Hit& h) { return h.target_name == queries[q].name; });
+                    for (auto& h : found) sanitize(h);
+                    merge_top(hits[q], found, opts.max_hits, hit_order);
+                }
                 if (collect) {
                     remove_self_alignments(traces, chunk, queries[q].name);
                     merge_top(aligns[q], traces, max_alignments, alignment_order);
