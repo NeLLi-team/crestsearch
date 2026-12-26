@@ -1,0 +1,4 @@
+search/bin/
+*.o
+*.out
+.build*/
