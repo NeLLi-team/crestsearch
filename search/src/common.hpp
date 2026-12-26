@@ -180,6 +180,7 @@ struct PrefilterOptions {
     int max_cands_per_query = 8000; // per-chunk candidate cap per query
     bool high_sensitivity = false;  // true for small/medium DBs (N_Q * N_T <= 6e8)
     bool use_msv = false;           // true when Q_aa * T_aa <= 1.2e13: exact 32-way AVX2 MSV all-pairs scan
+    bool compact_index = false;     // true for very large DBs (>2M targets) for faster 5-mer scan
 };
 
 struct SearchOptions {
