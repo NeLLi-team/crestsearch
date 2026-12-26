@@ -45,7 +45,7 @@ using detail::LocalAlignment;
 constexpr double LN2 = std::numbers::ln2;
 
 // Composition statistics: background pseudocounts added to the aligned target composition.
-constexpr double kCompPseudo = 50.0;
+constexpr double kCompPseudo = 12.0;
 // Null-2 prior: bias below -ln(omega) nats is attributed to chance.
 constexpr double kNull2Omega = 1.0 / 256.0;
 // Forward pair model: gap-open and gap-extend probabilities at the default gap costs, and the
@@ -55,13 +55,15 @@ constexpr double kFwdExtend = 0.6;
 constexpr double kFwdExit = 0.002;
 // Cost (nats, beyond log(m * n)) of adding a further domain to a Forward score.
 constexpr double kFwdRelocate = 7.0;
-constexpr double kFwdSwBias = 0.5;
-constexpr double kFwdBlend = 0.5;
+// Below this local/profile lambda ratio, repeated copies add nothing to a Forward score.
+constexpr double kFwdMultiRatio = 0.75;
+constexpr double kFwdBlend = 0.60;
 constexpr double kFwdK = 2.0;
 // Alignment trimming: per-column cost that a flank must out-score to stay in the profile.
-constexpr double kTrimTax = 1.0;
+constexpr double kTrimTax = 0.5;
 
-constexpr int kMaxForward = 1000;           // Forward-rescored hits per query and chunk
+constexpr int kMaxForward = 1200;           // Forward-rescored hits per query and chunk
+constexpr size_t kMaxAdjusted = 4500;       // hits per query and chunk aligned with start cells
 constexpr double kForwardSlack = 16.0;      // Forward can rescue E-values this far above e_report
 constexpr size_t kMaxTraceCells = 1u << 26; // larger alignment boxes never enter a profile
 constexpr int kMaxSeqLen = 65535;           // Hit coordinates are 16-bit
@@ -565,12 +567,18 @@ struct ForwardProfile {
 
 // ---------------------------------------------------------------- composition statistics
 
+struct CbsResult {
+    double adjusted = 0.0;      // Smith-Waterman score after correction
+    double lambda_ratio = 1.0;  // local over profile lambda, at most 1; 0 when no local lambda exists
+    double null2_nats = 0.0;    // null-2 bias of the aligned region
+};
+
 // Score after removing the part explained by amino-acid composition shared between the aligned
-// query columns and the aligned target residues. Uses the smaller of two estimates:
+// query columns and the aligned target residues. The adjusted score uses the smaller of two estimates:
 //   1. lambda rescaling: solve for lambda under the aligned target composition (Yu & Altschul);
 //   2. null-2 odds: log-odds of the target residues under the mean query-column distribution.
-double composition_adjusted_score(const QueryProfile& prof, const uint8_t* target,
-                                  const LocalAlignment& aln) {
+CbsResult composition_adjusted_score(const QueryProfile& prof, const uint8_t* target,
+                                     const LocalAlignment& aln) {
     const double raw = aln.score;
     std::array<double, AA_ALPHA> counts{};
     double n_res = 0.0;
@@ -601,20 +609,30 @@ double composition_adjusted_score(const QueryProfile& prof, const uint8_t* targe
             q_comp[a] += freq[a];
         }
     }
-    if (n_cols == 0) return raw;
+    if (n_cols == 0) return {raw, 1.0, 0.0};
     for (double& m : mass) m /= n_cols;
 
-    const double lambda_local = solve_lambda(mass);
-    const double by_lambda = lambda_local > 0.0
-                                 ? raw * std::min(1.0, lambda_local / prof.lambda_u)
-                                 : raw - std::max(0.0, mean_target - mean_bg);
+    const double ratio = std::min(1.0, solve_lambda(mass) / prof.lambda_u);
+    const double by_lambda = ratio > 0.0 ? raw * ratio : raw - std::max(0.0, mean_target - mean_bg);
 
     double null2 = 0.0;
     for (size_t a = 0; a < AA_ALPHA; ++a) {
         if (counts[a] > 0.0) null2 += counts[a] * std::log(std::max(q_comp[a] / n_cols, 1e-6) / BG_FREQ[a]);
     }
-    const double by_null2 = raw - std::max(0.0, null2 + std::log(kNull2Omega)) / prof.lambda_u;
-    return std::clamp(std::min(by_lambda, by_null2), 0.0, raw);
+    null2 = std::max(0.0, null2 + std::log(kNull2Omega));
+    const double by_null2 = raw - null2 / prof.lambda_u;
+    return {std::clamp(std::min(by_lambda, by_null2), 0.0, raw), ratio, null2};
+}
+
+// Forward log-odds after the same correction: scaled by the lambda ratio and charged the full
+// Smith-Waterman bias. Forward sums over the copies of a repeat, but both corrections describe one
+// copy. When bias explains much of the score, further copies are no evidence, so Forward may not
+// exceed the corrected Smith-Waterman score.
+double composition_adjusted_forward(double z, double lambda_u, double raw, const CbsResult& cbs) {
+    const double by_sub = z - std::max(lambda_u * (raw - cbs.adjusted), cbs.null2_nats);
+    const double by_ratio = cbs.lambda_ratio > 0.0 ? z * cbs.lambda_ratio : by_sub;
+    const double cap = cbs.lambda_ratio < kFwdMultiRatio ? lambda_u * cbs.adjusted : z;
+    return std::max(0.0, std::min({by_sub, by_ratio, cap}));
 }
 
 // ---------------------------------------------------------------- traceback
@@ -842,7 +860,7 @@ void score_chunk_candidates(const QueryProfile& prof,
     struct Scored {
         uint32_t local_id = 0;
         LocalAlignment aln;
-        double adjusted = 0.0;  // composition-adjusted Smith-Waterman score
+        CbsResult cbs;
         double bits = 0.0;
         double evalue = 0.0;
     };
@@ -852,19 +870,31 @@ void score_chunk_candidates(const QueryProfile& prof,
         return a.local_id < b.local_id;
     };
 
-    // Composition adjustment only lowers a score, so the raw E-value is a safe filter.
+    // Composition adjustment only lowers a score, so the raw E-value is a safe filter. Start
+    // cells and composition statistics are computed for the best raw scores only.
     const double e_pass = use_forward_rescore ? e_report * kForwardSlack : e_report;
-    std::vector<Scored> scored;
+    struct RawScore { int score; uint32_t local_id; };
+    std::vector<RawScore> passed;
     for (const Candidate& c : cands) {
-        const uint8_t* target = chunk.seq_ptr(c.local_t_id);
-        const int tlen = chunk.seq_len(c.local_t_id);
-        const int raw = sw_striped<false>(striped, target, tlen, ws).score;
+        const int raw = sw_striped<false>(striped, chunk.seq_ptr(c.local_t_id), chunk.seq_len(c.local_t_id), ws).score;
         if (raw == 0 || to_evalue(to_bits(prof.lambda_g * raw, prof.k_g)) > e_pass) continue;
+        passed.push_back({raw, c.local_t_id});
+    }
+    if (passed.size() > kMaxAdjusted) {
+        std::nth_element(passed.begin(), passed.begin() + kMaxAdjusted, passed.end(),
+                         [](const RawScore& a, const RawScore& b) {
+                             return a.score != b.score ? a.score > b.score : a.local_id < b.local_id;
+                         });
+        passed.resize(kMaxAdjusted);
+    }
+    std::vector<Scored> scored;
+    for (const RawScore& r : passed) {
+        const uint8_t* target = chunk.seq_ptr(r.local_id);
         Scored s;
-        s.local_id = c.local_t_id;
-        s.aln = sw_striped<true>(striped, target, tlen, ws);
-        s.adjusted = composition_adjusted_score(prof, target, s.aln);
-        s.bits = to_bits(prof.lambda_g * s.adjusted, prof.k_g);
+        s.local_id = r.local_id;
+        s.aln = sw_striped<true>(striped, target, chunk.seq_len(r.local_id), ws);
+        s.cbs = composition_adjusted_score(prof, target, s.aln);
+        s.bits = to_bits(prof.lambda_g * s.cbs.adjusted, prof.k_g);
         s.evalue = to_evalue(s.bits);
         if (s.evalue <= e_pass) scored.push_back(s);
     }
@@ -878,7 +908,7 @@ void score_chunk_candidates(const QueryProfile& prof,
             const int tlen = chunk.seq_len(s.local_id);
             const auto relocate = static_cast<float>(std::exp(-kFwdRelocate) / (static_cast<double>(prof.len) * tlen));
             const double z = forward.score(chunk.seq_ptr(s.local_id), tlen, relocate);
-            const double z_adj = z - kFwdSwBias * prof.lambda_u * (s.aln.score - s.adjusted);
+            const double z_adj = composition_adjusted_forward(z, prof.lambda_u, s.aln.score, s.cbs);
             s.bits = kFwdBlend * to_bits(z_adj, kFwdK) + (1.0 - kFwdBlend) * s.bits;
             s.evalue = to_evalue(s.bits);
         }
@@ -893,7 +923,7 @@ void score_chunk_candidates(const QueryProfile& prof,
         hit.evalue = s.evalue;
         hit.bitscore = s.bits;
         hit.raw_score = static_cast<float>(s.aln.score);
-        hit.cbs_adj = static_cast<float>(prof.lambda_g * (s.aln.score - s.adjusted) / LN2);
+        hit.cbs_adj = static_cast<float>(prof.lambda_g * (s.aln.score - s.cbs.adjusted) / LN2);
         hit.q_beg = static_cast<uint16_t>(s.aln.q_beg);
         hit.q_end = static_cast<uint16_t>(s.aln.q_end);
         hit.t_beg = static_cast<uint16_t>(s.aln.t_beg);
