@@ -7,5 +7,8 @@ if [ "$#" -lt 3 ]; then
 fi
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -x "$DIR/bin/crestsearch" ]; then
+    bash "$DIR/build.sh"
+fi
 THREADS="${4:-1}"
 exec "$DIR/bin/crestsearch" "$1" "$2" "$3" "$THREADS"

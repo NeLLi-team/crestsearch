@@ -372,8 +372,15 @@ TargetProfiles score_target_profiles(const std::vector<QuerySeq>& queries,
 void enrich_top_targets(const std::vector<QuerySeq>& queries, std::vector<QueryProfile>& profiles,
                         const TargetChunk& db, DbStats stats, const SearchOptions& opts,
                         Hits& hits, Alignments& last_aligns) {
-    auto [t_profiles, mapping] = score_target_profiles(queries, profiles, db, stats, opts, hits);
     constexpr double inclusion = 1e-2;
+    std::vector<size_t> pre_confident(queries.size(), 0);
+    for (uint32_t q = 0; q < queries.size(); ++q) {
+        for (const auto& h : hits[q]) {
+            if (h.evalue > inclusion) break;
+            if (h.target_name != queries[q].name) ++pre_confident[q];
+        }
+    }
+    auto [t_profiles, mapping] = score_target_profiles(queries, profiles, db, stats, opts, hits);
     std::vector<uint32_t> awakened;
     for (uint32_t q = 0; q < queries.size(); ++q) {
         size_t confident = 0;
@@ -382,9 +389,7 @@ void enrich_top_targets(const std::vector<QuerySeq>& queries, std::vector<QueryP
             if (h.target_name != queries[q].name) ++confident;
         }
         if (!confident) continue;
-        const size_t previous = std::count_if(last_aligns[q].begin(), last_aligns[q].end(),
-            [](const ProfileAlign& a) { return a.evalue <= inclusion; });
-        if (!profiles[q].has_profile || confident >= previous + 2) awakened.push_back(q);
+        if (!profiles[q].has_profile || confident >= pre_confident[q] + 2) awakened.push_back(q);
     }
     if (awakened.empty()) return;
 
@@ -413,6 +418,19 @@ void enrich_top_targets(const std::vector<QuerySeq>& queries, std::vector<QueryP
         aw_profiles[k] = build_next_profile(queries[q], profiles[q], merged);
     }
 
+    size_t kept = 0;
+    for (size_t k = 0; k < awakened.size(); ++k) {
+        if (!aw_profiles[k].has_profile) continue;
+        if (kept != k) {
+            awakened[kept] = awakened[k];
+            aw_profiles[kept] = std::move(aw_profiles[k]);
+        }
+        ++kept;
+    }
+    awakened.resize(kept);
+    aw_profiles.resize(kept);
+    if (awakened.empty()) return;
+
     auto candidates = scan_profiles(aw_profiles, db, {opts.threads, 4, 5000, true, true, false});
     Hits aw_hits(awakened.size());
     #pragma omp parallel for num_threads(opts.threads) schedule(dynamic)
@@ -424,16 +442,20 @@ void enrich_top_targets(const std::vector<QuerySeq>& queries, std::vector<QueryP
                                false, inclusion, opts.evalue_report, row, ignored);
         std::erase_if(row, [&](const Hit& h) { return h.target_name == queries[q].name; });
         for (auto& h : row) sanitize(h);
-        std::ranges::move(hits[q], std::back_inserter(row));
         keep_best_by_id(row, &Hit::t_global_id, hit_order);
         std::sort(row.begin(), row.end(), hit_order);
         if (row.size() > size_t(opts.max_hits)) row.resize(opts.max_hits);
     }
     rescore_profile_profile(aw_profiles, t_profiles, mapping, stats, opts.threads, aw_hits);
     for (size_t k = 0; k < awakened.size(); ++k) {
-        std::sort(aw_hits[k].begin(), aw_hits[k].end(), hit_order);
-        profiles[awakened[k]] = std::move(aw_profiles[k]);
-        hits[awakened[k]] = std::move(aw_hits[k]);
+        const uint32_t q = awakened[k];
+        auto& row = aw_hits[k];
+        std::ranges::move(hits[q], std::back_inserter(row));
+        keep_best_by_id(row, &Hit::t_global_id, hit_order);
+        std::sort(row.begin(), row.end(), hit_order);
+        if (row.size() > size_t(opts.max_hits)) row.resize(opts.max_hits);
+        profiles[q] = std::move(aw_profiles[k]);
+        hits[q] = std::move(row);
     }
 }
 
@@ -471,7 +493,7 @@ void run(const char* query_path, const char* db_path, const char* out_path, cons
     const bool use_msv = stats.n_seqs <= 300'000 &&
                          stats.total_res <= 12'000'000'000'000ULL / std::max<uint64_t>(1, total_q_aa);
     const bool compact = !use_msv && stats.n_seqs > 2'000'000;
-    const bool sensitive = use_msv || uint64_t(queries.size()) * stats.n_seqs <= 600'000'000ULL;
+    const bool sensitive = use_msv || (!compact && uint64_t(queries.size()) * stats.n_seqs <= 600'000'000ULL);
     TargetChunk chunk;
     const bool resident = use_msv && stream.next_chunk(chunk) && chunk.count == stats.n_seqs;
     auto mapping = resident ? all_vs_all_mapping(queries, chunk) : std::vector<int>{};

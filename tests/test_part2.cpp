@@ -52,6 +52,7 @@ Sequence random_sequence(int len) {
 
 // A different residue drawn from the BLOSUM62 substitution distribution of `a`.
 uint8_t substitute(uint8_t a) {
+    a &= AA_CODE_MASK;
     std::array<double, AA_ALPHA> w{};
     for (size_t b = 0; b < w.size(); ++b) w[b] = b == a ? 0.0 : BG_FREQ[b] * std::exp(B62_LAMBDA_UNGAPPED * BLOSUM62[a][b]);
     return static_cast<uint8_t>(std::discrete_distribution<int>(w.begin(), w.end())(rng));

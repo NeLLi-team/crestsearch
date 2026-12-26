@@ -18,7 +18,7 @@
   },
   "development": {
     "budget_s": 7200,
-    "used_s": 0,
+    "used_s": 6900,
     "network": "none",
     "data": "synthetic protein homology families and local public benchmark aggregate metrics"
   },
