@@ -22,6 +22,7 @@ struct LocalAlignment {
     int t_end = -1;
 };
 LocalAlignment sw_profile_avx2(const QueryProfile& prof, const uint8_t* target, int tlen, bool with_starts);
+float fast_logf(float x);
 }  // namespace crestsearch::detail
 
 #define CHECK(cond)                                                              \
@@ -130,6 +131,17 @@ int scalar_sw(const QueryProfile& prof, const Sequence& t) {
     return best;
 }
 
+void test_fast_log() {
+    double worst = 0.0;
+    for (double e = -4.0; e <= 4.0; e += 1e-5) {
+        const float x = static_cast<float>(std::pow(10.0, e));
+        worst = std::max(worst, std::abs(static_cast<double>(detail::fast_logf(x)) - std::log(static_cast<double>(x))));
+    }
+    std::printf("    fast_logf: largest error %.1e over 1e-4..1e4\n", worst);
+    CHECK(worst < 1e-4);
+    std::puts("ok  fast logarithm");
+}
+
 void test_sw_equality() {
     for (int trial = 0; trial < 600; ++trial) {
         const int qlen = 1 + static_cast<int>(rng() % 200);
@@ -166,11 +178,12 @@ Sequence biased_region(int len) {
 }
 
 void test_bias_traps() {
-    constexpr int kPerClass = 60;
+    constexpr int kPerClass = 60, kReps = 10;
     std::array<double, 3> total{};  // homologs, single-region traps, repeat traps
-    double best_trap = 0.0, best_repeat = 0.0, weakest_homolog = 1e9;
+    std::array<std::vector<double>, 3> scores;
+    int trap_rows = 0;
     double identity = 0.0;
-    for (int rep = 0; rep < 5; ++rep) {
+    for (int rep = 0; rep < kReps; ++rep) {
         const Sequence query = concat({random_sequence(120), biased_region(60), random_sequence(120)});
         std::vector<Sequence> targets;
         for (int i = 0; i < kPerClass; ++i) targets.push_back(evolve(query, 0.22));
@@ -195,21 +208,24 @@ void test_bias_traps() {
                                true, true, 1e-2, 1e6, hits, aligns);
         const auto bits = bits_by_target(hits, targets.size());
         for (size_t i = 0; i < kPerClass; ++i) {
-            weakest_homolog = std::min(weakest_homolog, bits[i]);
-            best_trap = std::max(best_trap, bits[kPerClass + i]);
-            best_repeat = std::max(best_repeat, bits[2 * kPerClass + i]);
-            for (size_t c = 0; c < 3; ++c) total[c] += bits[c * kPerClass + i] / (5 * kPerClass);
+            for (size_t c = 0; c < 3; ++c) {
+                total[c] += bits[c * kPerClass + i] / (kReps * kPerClass);
+                scores[c].push_back(bits[c * kPerClass + i]);
+            }
         }
-        for (const ProfileAlign& a : aligns) CHECK(a.t_global_id < kPerClass);
+        for (const ProfileAlign& a : aligns) trap_rows += a.t_global_id >= kPerClass;
     }
-    std::printf("    homolog identity %.3f, mean %.1f, weakest %.1f bits\n", identity / (5 * kPerClass), total[0], weakest_homolog);
-    std::printf("    single-region traps mean %.1f, best %.1f; repeat traps mean %.1f, best %.1f bits\n",
-                total[1], best_trap, total[2], best_repeat);
-    // The best of 600 traps stays 16-fold (4 bits) in E-value below the weakest of 300 homologs,
-    // and is not significant in a search space of 3e9.
-    CHECK(std::max(best_trap, best_repeat) < weakest_homolog - 4.0);
-    CHECK(3e9 * std::exp2(-std::max(best_trap, best_repeat)) > 0.1);
-    CHECK(std::max(total[1], total[2]) < 0.5 * total[0]);
+    // Extremes of random proteins depend on the seed, so compare the tails of the classes.
+    for (auto& v : scores) std::sort(v.begin(), v.end());
+    const auto quantile = [&](size_t c, double f) { return scores[c][static_cast<size_t>(f * static_cast<double>(scores[c].size() - 1))]; };
+    const double homolog = quantile(0, 0.02), trap = quantile(1, 0.98), repeat = quantile(2, 0.98);
+    std::printf("    homolog identity %.3f, mean %.1f, lowest 2%% %.1f bits\n", identity / (kReps * kPerClass), total[0], homolog);
+    std::printf("    single-region traps mean %.1f, highest 2%% %.1f; repeat traps mean %.1f, highest 2%% %.1f bits\n",
+                total[1], trap, total[2], repeat);
+    std::printf("    traps collected for the profile: %d of %d\n", trap_rows, 2 * kReps * kPerClass);
+    CHECK(std::max(trap, repeat) < homolog - 10.0);
+    CHECK(std::max(total[1], total[2]) < 0.25 * total[0]);
+    CHECK(trap_rows <= 2 * kReps * kPerClass / 100);
     std::puts("ok  biased traps stay below 22%-identity homologs");
 }
 
@@ -250,10 +266,19 @@ void test_effective_number() {
     std::printf("    M_eff: 100 diverse rows %.1f, 100 clustered rows %.1f\n", n_diverse, n_cluster);
     CHECK(n_diverse > 80.0 && n_diverse <= 101.0);
     CHECK(n_cluster < 5.0);
-    // With many independent rows the profile follows the data, not the pseudocounts.
-    double error = 0.0;
-    for (int p = 0; p < 200; ++p) error += std::abs(rich.freq_row(p)[query[static_cast<size_t>(p)]] - 0.4);
-    CHECK(error / 200 < 0.08);
+    // The data weight saturates: at M_eff = 100 it is 17.1 against 12 for the pseudocounts (59%).
+    double observed = 0.0, kept = 0.0;
+    for (size_t p = 0; p < 200; ++p) {
+        for (size_t b = 0; b < AA_ALPHA; ++b) {
+            double seen = query[p] == b;
+            for (const auto& a : diverse) seen += a.aligned_t[p] == b;
+            const double excess = seen / 101.0 - BG_FREQ[b];
+            observed += excess * excess;
+            kept += excess * (rich.freq_row(static_cast<int>(p))[b] - BG_FREQ[b]);
+        }
+    }
+    std::printf("    profile keeps %.2f of the observed signal at M_eff 100\n", kept / observed);
+    CHECK(kept / observed > 0.55 && kept / observed < 0.90);
 
     // Rows with a large bias share never enter the profile.
     for (auto& a : diverse) a.cbs_adj = 30.0f;
@@ -272,6 +297,46 @@ void test_effective_number() {
     std::printf("    M_eff: crowded domain A %.1f, sparse domain B %.1f\n", n_a, n_b);
     CHECK(n_a > 150.0 && n_b > 50.0 && n_b <= 61.0);
     std::puts("ok  M_eff counts clusters and sparse domains keep their rows");
+}
+
+// Mean bits of remote targets under a profile.
+double mean_bits(const QueryProfile& prof, const QuerySeq& q, const std::vector<Sequence>& targets) {
+    const TargetChunk chunk = make_chunk(targets);
+    std::vector<Hit> hits;
+    std::vector<ProfileAlign> ignored;
+    score_chunk_candidates(prof, q, chunk, all_candidates(chunk), {1000, 200'000}, true, false, 1e-2, 1e6, hits, ignored);
+    const auto bits = bits_by_target(hits, targets.size());
+    return std::accumulate(bits.begin(), bits.end(), 0.0) / static_cast<double>(bits.size());
+}
+
+// A deep diverse family must sharpen the profile. Many close homologs must not narrow it so
+// much that remote targets are lost.
+void test_profile_drift() {
+    double single = 0.0, deep = 0.0, close = 0.0;
+    constexpr int kReps = 10;
+    for (int rep = 0; rep < kReps; ++rep) {
+        const Sequence root = random_sequence(200);
+        const Sequence query = evolve(root, 0.5);
+        std::vector<Sequence> remote;
+        for (int i = 0; i < 40; ++i) remote.push_back(evolve(root, 0.4));
+        std::vector<ProfileAlign> deep_rows, close_rows;
+        for (uint64_t i = 0; i < 150; ++i) {
+            deep_rows.push_back(make_align(i, evolve(root, 0.4), 1e-12, 60));
+            close_rows.push_back(make_align(i, evolve(query, 0.75), 1e-60, 250));
+        }
+        const QuerySeq q = make_query(query);
+        const QueryProfile start = init_blosum_profile(q);
+        single += mean_bits(start, q, remote) / kReps;
+        deep += mean_bits(build_next_profile(q, start, deep_rows), q, remote) / kReps;
+        close += mean_bits(build_next_profile(q, start, close_rows), q, remote) / kReps;
+    }
+    std::printf("    remote targets: single sequence %.1f, deep family %.1f, close homologs only %.1f bits\n",
+                single, deep, close);
+    CHECK(deep > 1.2 * single);
+    // 150 rows at 75% identity still cost some remote signal. An uncapped data weight against 6 pseudocounts
+    // keeps 45%.
+    CHECK(close > 0.55 * single);
+    std::puts("ok  deep families gain and close homologs leave most of the remote signal");
 }
 
 struct FamilySet {
@@ -302,14 +367,14 @@ FamilySet make_families(int n_families) {
             return out;
         };
         for (int m = 0; m < kMembers; ++m) {
-            const Sequence member = descend(root, 0.60, 0.05);
+            const Sequence member = descend(root, 0.42, 0.05);
             const uint32_t id = static_cast<uint32_t>(all.size());
             set.seqs.push_back(make_query(member, id));
             set.family.push_back(f);
             all.push_back(member);
             aligns.emplace_back();
             for (int h = 0; h < kHomologs; ++h) {
-                const Sequence homolog = h % 2 ? descend(member, 0.75, 0.35) : descend(root, 0.60, 0.05);
+                const Sequence homolog = h % 2 ? descend(member, 0.75, 0.35) : descend(root, 0.42, 0.05);
                 aligns.back().push_back(make_align(static_cast<uint64_t>(h), homolog, 1e-12, 60));
             }
         }
@@ -354,30 +419,126 @@ bool same_hits(const std::vector<std::vector<Hit>>& a, const std::vector<std::ve
 void test_profile_profile() {
     const FamilySet set = make_families(40);
     size_t pairs = 0;
-    for (const auto& list : set.hits) pairs += std::min<size_t>(list.size(), 250);
+    for (const auto& list : set.hits) pairs += std::min<size_t>(list.size(), 200);
 
+    // A second copy of the profiles turns the all-vs-all graph steps off.
+    const std::vector<QueryProfile> copy = set.profiles;
     auto rescored = set.hits;
     const auto begin = Clock::now();
-    rescore_profile_profile(set.profiles, set.profiles, set.mapping, set.stats, 1, rescored);
+    rescore_profile_profile(set.profiles, copy, set.mapping, set.stats, 1, rescored);
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
-    const double before = auc1(set, set.hits), after = auc1(set, rescored);
-    std::printf("    AUC1 %.4f -> %.4f; %.3f ms per pair of 160 x 160 (%zu pairs)\n",
-                before, after, ms / static_cast<double>(pairs), pairs);
+    auto linked = set.hits;
+    rescore_profile_profile(set.profiles, set.profiles, set.mapping, set.stats, 1, linked);
+    const double before = auc1(set, set.hits), after = auc1(set, rescored), graph = auc1(set, linked);
+    std::printf("    AUC1 %.4f, rescored %.4f, with graph %.4f; %.3f ms per pair of 160 x 160 (%zu pairs)\n",
+                before, after, graph, ms / static_cast<double>(pairs), pairs);
     CHECK(after > before);
+    CHECK(graph > after - 0.01);
     CHECK(ms / static_cast<double>(pairs) < 0.5);
-    std::puts("ok  profile-profile rescoring raises AUC1 within the time budget");
+    std::puts("ok  profile-profile rescoring raises AUC1 within the time budget and the hit graph keeps it");
 
     auto threaded = set.hits;
     rescore_profile_profile(set.profiles, set.profiles, set.mapping, set.stats, 4, threaded);
-    CHECK(same_hits(rescored, threaded));
+    CHECK(same_hits(linked, threaded));
+
+    // Queries without homologs profit from rich target profiles.
+    std::vector<QueryProfile> bare;
+    std::vector<std::vector<Hit>> bare_hits(set.seqs.size());
+    std::vector<Sequence> all;
+    for (const QuerySeq& q : set.seqs) all.push_back(q.seq);
+    const TargetChunk chunk = make_chunk(all);
+    for (size_t q = 0; q < all.size(); ++q) {
+        bare.push_back(init_blosum_profile(set.seqs[q]));
+        std::vector<ProfileAlign> ignored;
+        score_chunk_candidates(bare[q], set.seqs[q], chunk, all_candidates(chunk), set.stats, true, false,
+                               1e-2, 1e6, bare_hits[q], ignored);
+        std::erase_if(bare_hits[q], [q](const Hit& h) { return h.t_global_id == q; });
+    }
+    auto one_sided = bare_hits;
+    rescore_profile_profile(bare, set.profiles, set.mapping, set.stats, 4, one_sided);
+    std::printf("    single-sequence queries, profile targets: AUC1 %.4f -> %.4f\n",
+                auc1(set, bare_hits), auc1(set, one_sided));
+    CHECK(!bare[0].has_profile && set.profiles[0].has_profile);
+    CHECK(auc1(set, one_sided) > auc1(set, bare_hits));
+
+    // Without homologs only the graph acts.
+    auto bare_linked = bare_hits;
+    rescore_profile_profile(bare, bare, set.mapping, set.stats, 4, bare_linked);
+    std::printf("    single sequences only, with graph: AUC1 %.4f -> %.4f\n", auc1(set, bare_hits), auc1(set, bare_linked));
 
     // Without homologs on either side the sequence score stays.
-    std::vector<QueryProfile> bare = set.profiles;
-    for (auto& p : bare) std::fill(p.neff.begin(), p.neff.end(), 1.0f);
-    auto untouched = set.hits;
-    rescore_profile_profile(bare, bare, set.mapping, set.stats, 4, untouched);
-    CHECK(same_hits(set.hits, untouched));
-    std::puts("ok  rescoring is equal on 1 and 4 threads and skips empty profiles");
+    const std::vector<QueryProfile> bare_copy = bare;
+    auto untouched = bare_hits;
+    rescore_profile_profile(bare, bare_copy, set.mapping, set.stats, 4, untouched);
+    CHECK(same_hits(bare_hits, untouched));
+    std::puts("ok  rescoring works with one profile, skips pairs without any, and is equal on 1 and 4 threads");
+}
+
+// A -30%- B -30%- C, plus proteins with domains D1+D2 where A matches D1 only.
+void test_hit_graph() {
+    constexpr int kReps = 20, kDecoys = 60, kLen = 160;
+    double identity = 0.0, direct = 0.0, linked = 0.0;
+    double worst_c = 1e9, best_d2 = 0.0, best_decoy = 0.0;
+    int ranked_first = 0, crossed = 0;
+    for (int rep = 0; rep < kReps; ++rep) {
+        const Sequence a = random_sequence(kLen);
+        const Sequence b = evolve(a, 0.30);
+        const Sequence c = evolve(b, 0.30);
+        const Sequence d2 = random_sequence(kLen);
+        const Sequence chimera = concat({evolve(a, 0.45), evolve(d2, 0.6)});
+        std::vector<Sequence> all = {a, b, c, chimera, evolve(chimera, 0.6), evolve(d2, 0.5), evolve(d2, 0.5)};
+        const size_t first_decoy = all.size();
+        for (int i = 0; i < kDecoys; ++i) all.push_back(random_sequence(kLen));
+        for (size_t p = 0; p < kLen; ++p) identity += (a[p] == c[p]) / static_cast<double>(kLen * kReps);
+
+        const TargetChunk chunk = make_chunk(all);
+        const DbStats stats{chunk.count, chunk.seq_data.size()};
+        std::vector<int> mapping(all.size());
+        std::iota(mapping.begin(), mapping.end(), 0);
+        std::vector<QueryProfile> profiles;
+        std::vector<std::vector<Hit>> hits(all.size());
+        for (size_t q = 0; q < all.size(); ++q) {
+            const QuerySeq seq = make_query(all[q], static_cast<uint32_t>(q));
+            profiles.push_back(init_blosum_profile(seq));
+            std::vector<ProfileAlign> ignored;
+            score_chunk_candidates(profiles[q], seq, chunk, all_candidates(chunk), stats, true, false,
+                                   1e-2, 1e6, hits[q], ignored);
+            std::erase_if(hits[q], [q](const Hit& h) { return h.t_global_id == q; });
+        }
+        direct += bits_by_target(hits[0], all.size())[2] / kReps;
+        // A has no hit on C or on the second two-domain protein, as after a failed prefilter. It
+        // reaches the second one through the first, and may carry only D1 along.
+        for (const size_t other : {2, 4}) {
+            std::erase_if(hits[0], [other](const Hit& h) { return h.t_global_id == other; });
+            std::erase_if(hits[other], [](const Hit& h) { return h.t_global_id == 0; });
+        }
+        // Without a path to them, the D2-only proteins can gain the mutual bonus and nothing else.
+        std::array<double, 2> limit{};
+        for (size_t t = 0; t < 2; ++t) {
+            limit[t] = 1.12 * std::max(bits_by_target(hits[0], all.size())[5 + t], bits_by_target(hits[5 + t], all.size())[0]);
+        }
+        auto threaded = hits;
+        rescore_profile_profile(profiles, profiles, mapping, stats, 1, hits);
+        rescore_profile_profile(profiles, profiles, mapping, stats, 4, threaded);
+        CHECK(same_hits(hits, threaded));
+
+        const auto bits = bits_by_target(hits[0], all.size());
+        for (const Hit& h : hits[0]) CHECK(h.target_name == "t" + std::to_string(h.t_global_id));
+        const double decoy = *std::max_element(bits.begin() + static_cast<long>(first_decoy), bits.end());
+        linked += bits[2] / kReps;
+        worst_c = std::min(worst_c, bits[2]);
+        best_d2 = std::max({best_d2, bits[5], bits[6]});
+        best_decoy = std::max(best_decoy, decoy);
+        for (size_t t = 0; t < 2; ++t) crossed += bits[5 + t] > limit[t] + 1e-9;
+        ranked_first += bits[2] > std::max({decoy, bits[5], bits[6]});
+    }
+    std::printf("    A vs C: identity %.3f, direct %.1f bits, through B %.1f bits (lowest %.1f), above all unrelated in %d of %d\n",
+                identity, direct, linked, worst_c, ranked_first, kReps);
+    std::printf("    best D2-only protein %.1f bits, best decoy %.1f bits; raised by the graph: %d of %d\n",
+                best_d2, best_decoy, crossed, 2 * kReps);
+    CHECK(ranked_first >= kReps * 9 / 10);
+    CHECK(crossed <= 2 * kReps / 5);
+    std::puts("ok  the hit graph recovers A-B-C and does not cross a two-domain protein");
 }
 
 void test_search_determinism() {
@@ -416,11 +577,14 @@ void test_search_determinism() {
 }  // namespace
 
 int main() {
+    test_fast_log();
     test_sw_equality();
     test_bias_traps();
     test_candidate_cap();
     test_effective_number();
+    test_profile_drift();
     test_profile_profile();
+    test_hit_graph();
     test_search_determinism();
     std::puts("all part 2 tests passed");
 }

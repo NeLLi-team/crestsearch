@@ -45,9 +45,9 @@ using detail::LocalAlignment;
 constexpr double LN2 = std::numbers::ln2;
 
 // Composition statistics: background pseudocounts added to the aligned target composition.
-constexpr double kCompPseudo = 12.0;
-// Null-2 prior: bias below -ln(omega) nats is attributed to chance.
-constexpr double kNull2Omega = 1.0 / 256.0;
+constexpr double kCompPseudo = 100.0;
+// Null-2 bias below this many nats is normal for a globular domain and costs nothing.
+constexpr double kNull2Threshold = 9.5;
 // Forward pair model: gap-open and gap-extend probabilities at the default gap costs, and the
 // per-column probability of leaving the aligned region.
 constexpr double kFwdOpen = 0.02;
@@ -60,9 +60,11 @@ constexpr double kFwdMultiRatio = 0.75;
 constexpr double kFwdBlend = 0.60;
 constexpr double kFwdK = 2.0;
 // Alignment trimming: per-column cost that a flank must out-score to stay in the profile.
-constexpr double kTrimTax = 0.5;
+constexpr double kTrimTax = 1.2;
 
-constexpr int kMaxForward = 1200;           // Forward-rescored hits per query and chunk
+constexpr size_t kMaxForward = 1200;        // Forward-rescored hits per query and chunk
+constexpr size_t kSmallCandidates = 1000;   // up to this many candidates, Forward takes only the
+constexpr size_t kMinForward = 220;         // best third of them, and at least this many hits
 constexpr size_t kMaxAdjusted = 4500;       // hits per query and chunk aligned with start cells
 constexpr double kForwardSlack = 16.0;      // Forward can rescue E-values this far above e_report
 constexpr size_t kMaxTraceCells = 1u << 26; // larger alignment boxes never enter a profile
@@ -619,7 +621,7 @@ CbsResult composition_adjusted_score(const QueryProfile& prof, const uint8_t* ta
     for (size_t a = 0; a < AA_ALPHA; ++a) {
         if (counts[a] > 0.0) null2 += counts[a] * std::log(std::max(q_comp[a] / n_cols, 1e-6) / BG_FREQ[a]);
     }
-    null2 = std::max(0.0, null2 + std::log(kNull2Omega));
+    null2 = std::max(0.0, null2 - kNull2Threshold);
     const double by_null2 = raw - null2 / prof.lambda_u;
     return {std::clamp(std::min(by_lambda, by_null2), 0.0, raw), ratio, null2};
 }
@@ -902,7 +904,8 @@ void score_chunk_candidates(const QueryProfile& prof,
 
     if (use_forward_rescore && !scored.empty()) {
         forward.build(prof);
-        const size_t n = std::min(scored.size(), static_cast<size_t>(kMaxForward));
+        const size_t budget = cands.size() <= kSmallCandidates ? std::max(kMinForward, cands.size() / 3) : kMaxForward;
+        const size_t n = std::min(scored.size(), budget);
         for (size_t i = 0; i < n; ++i) {
             Scored& s = scored[i];
             const int tlen = chunk.seq_len(s.local_id);

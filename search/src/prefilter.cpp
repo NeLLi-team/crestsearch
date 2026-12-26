@@ -15,6 +15,7 @@ namespace crestsearch {
 namespace {
 
 constexpr unsigned distance_limit = 56;
+constexpr int padding = 32;
 constexpr uint32_t strong = 1u << 31;
 // A, RK, N, D, C, QE, G, H, IV, LM, FY, P, ST, W.
 constexpr uint8_t group[AA_ALPHA] = {0,1,2,3,4,5,5,6,7,8,9,1,9,10,11,12,12,13,10,8};
@@ -33,7 +34,15 @@ constexpr auto pattern = std::array{0, 1, 2};
 template<>
 constexpr auto pattern<5> = std::array{0, 1, 2, 3, 4};
 template<>
-constexpr auto pattern<9> = std::array{0, 1, 3, 6, 8};
+constexpr auto pattern<7> = std::array{0, 1, 2, 4, 6};
+
+template<int Span>
+uint32_t seed_code(const uint8_t* seq) {
+    uint32_t code = 0;
+    for (int pos : pattern<Span>)
+        code = code * alphabet<Span> + (Span == 3 ? seq[pos] : group[seq[pos]]);
+    return code;
+}
 
 template<int Span>
 constexpr int weight = pattern<Span>.size();
@@ -103,7 +112,7 @@ struct Seed {
 template<int Span>
 void make_seeds(const QueryProfile& prof, uint32_t base, int iteration,
                 std::vector<Seed>& dest) {
-    int floor = Span == 3 ? (iteration || prof.len < 90 ? 10 : 11) : (iteration ? 15 : 17);
+    int floor = Span == 3 ? (iteration || prof.len < 90 ? 10 : 11) : (iteration ? 15 : 16);
     int single = (Span == 3 ? 19 : 30) * PSSM_SCALE;
     Neighborhood<Span> neighbors;
     neighbors.capacity = Span == 3 ? 80 : (iteration ? 44 : 36);
@@ -159,14 +168,14 @@ struct Block {
         }
         if (size >= strong) throw std::length_error("Query block too large");
         sites.resize(size);
-        letters.assign(size + 32, AA_OUTSIDE);
+        letters.assign(size + 2 * padding, AA_OUTSIDE);
         std::vector<std::vector<Seed>> seeds(count);
         #pragma omp parallel for num_threads(opts.threads) schedule(dynamic, 4)
         for (uint32_t q = 0; q < count; ++q) {
             const auto& prof = profiles[queries[q]];
             for (int i = 0; i < prof.len; ++i) {
                 sites[base[q] + i] = {q, i};
-                if (prof.seq[i] < AA_X) letters[base[q] + 16 + i] = prof.seq[i];
+                if (prof.seq[i] < AA_X) letters[base[q] + padding + i] = prof.seq[i];
             }
             make_seeds<Span>(prof, base[q], opts.iteration, seeds[q]);
         }
@@ -185,38 +194,96 @@ struct Block {
     }
 };
 
-// A seed with strong flanking identity can trigger on its own. Exclude the
-// word itself and the padding at sequence ends from the supporting matches.
+uint32_t match_mask(const uint8_t* query, const uint8_t* target) {
+#ifdef __AVX2__
+    auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(query));
+    auto t = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(target));
+    return _mm256_movemask_epi8(_mm256_cmpeq_epi8(q, t));
+#else
+    unsigned matches = 0;
+    for (int i = 0; i < 32; ++i) matches |= unsigned(query[i] == target[i]) << i;
+    return matches;
+#endif
+}
+
+// Distinct query and target padding prevents matches beyond either end.
+// A 64-residue window gives distant matches more chances to support a
+// spaced word. Count exact matches, including those within the reduced word.
 template<int Span>
 bool supported(const uint8_t* query, const uint8_t* target) {
+    if constexpr (Span == 7) {
+        uint64_t lo = match_mask(query - 28, target - 28);
+        uint64_t hi = match_mask(query + 4, target + 4);
+        return std::popcount(lo | (hi << 32)) >= 13;
+    }
     constexpr unsigned word = [] {
         unsigned bits = 0;
         for (int pos : pattern<Span>) bits |= 1u << (pos + 14);
         return bits;
     }();
-#ifdef __AVX2__
-    auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(query));
-    auto t = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(target));
-    unsigned matches = _mm256_movemask_epi8(_mm256_cmpeq_epi8(q, t));
-#else
-    unsigned matches = 0;
-    for (int i = 0; i < 32; ++i) matches |= unsigned(query[i] == target[i]) << i;
-#endif
+    unsigned matches = match_mask(query - 14, target - 14);
     return std::popcount(matches & ~word) >= (Span == 3 ? 7 : 6);
 }
 
-int ungapped(const QueryProfile& prof, const uint8_t* target, int len, int diag) {
-    int q = std::max(0, -diag);
-    int t = std::max(0, diag);
-    int n = std::min(prof.len - q, len - t);
-    auto row = prof.pssm_row(q);
+}  // namespace
+
+namespace detail {
+
+// The database sketches and query scanner must use the same alphabet and shape.
+void spaced_words(const uint8_t* seq, int len, std::vector<uint32_t>& codes) {
+    codes.clear();
+    for (int i = 0, valid = 0; i < len; ++i) {
+        valid = seq[i] < AA_X ? valid + 1 : 0;
+        if (valid >= 7) codes.push_back(seed_code<7>(seq + i - 6));
+    }
+}
+
+// Anchor the HSP on the complete seed (including the skipped positions).
+// Return the score and the last seed start covered by the right extension.
+std::pair<int, int> ungapped(const QueryProfile& prof, const uint8_t* target, int len,
+                             int pos, int j, int span) {
+    constexpr int xdrop = 16 * PSSM_SCALE;
+    const int limit = std::min(prof.len - pos, len - j);
+    const auto* seed = prof.pssm_row(pos);
+    auto* row = seed;
+    const auto* t = target + j;
+    int cur = 0;
+    for (int i = 0; i < span; ++i, row += 21)
+        cur += row[t[i]];
+    int right = cur, end = span;
+    while (end < limit) {
+        cur += row[t[end++]];
+        row += 21;
+        if (cur < right - xdrop) break;
+        right = std::max(right, cur);
+    }
+    cur = 0;
+    int left = 0;
+    row = seed;
+    for (int i = 1, n = std::min(pos, j); i <= n; ++i) {
+        row -= 21;
+        cur += row[t[-i]];
+        if (cur < left - xdrop) break;
+        left = std::max(left, cur);
+    }
+    return {left + right, j + end - span};
+}
+
+// A long match can be split by a short trough. Reconcile those segments
+// once per strong pair, never on the path for ordinary word hits.
+int refine_strong(const QueryProfile& p, const uint8_t* target, int len, int diag, int score) {
+    if (score < 48 * PSSM_SCALE) return score;
+    int q = std::max(0, -diag), t = std::max(0, diag);
     int run = 0, best = 0;
-    for (int i = 0; i < n; ++i, row += 21) {
-        run = std::max(0, run + row[target[t + i]]);
+    for (int n = std::min(p.len - q, len - t); n > 0; --n, ++q, ++t) {
+        run = std::max(0, run + p.pssm_row(q)[target[t]]);
         best = std::max(best, run);
     }
     return best;
 }
+
+}  // namespace detail
+namespace {
 
 bool better(const Candidate& a, const Candidate& b) {
     if (a.ungapped_score != b.ungapped_score) return a.ungapped_score > b.ungapped_score;
@@ -365,15 +432,15 @@ struct Scanner {
         : block(b), profiles(p), opts(options), lists(output),
           last(std::bit_ceil(b.sites.size())), best(b.queries.size()) {}
 
-    void extend(uint32_t site, int j, uint32_t tid, int len) {
+    int extend(uint32_t site, int j, uint32_t tid, int len) {
         auto [q, pos] = block.sites[site];
         int diag = j - pos;
         const auto& prof = profiles[block.queries[q]];
-        int score = ungapped(prof, clean.data() + 16, len, diag);
+        auto [score, covered] = detail::ungapped(prof, clean.data() + padding, len, pos, j, block.span);
         int length_term = std::min(prof.len, len) / 28;
         int minimum = opts.high_sensitivity ? std::min(22, 13 + length_term)
-                                            : std::min(opts.iteration == 0 ? 25 : 23, 15 + length_term);
-        if (score < minimum * PSSM_SCALE) return;
+                                            : std::min(opts.iteration == 0 ? 23 : 21, 14 + length_term);
+        if (score < minimum * PSSM_SCALE) return covered;
         auto& b = best[q];
         if (b.visit != tid) {
             touched.push_back(q);
@@ -381,13 +448,16 @@ struct Scanner {
         } else if (score > b.score || (score == b.score && diag < b.diag)) {
             b = {tid, score, diag};
         }
+        return covered;
     }
 
-    void emit(uint32_t tid) {
+    void emit(uint32_t tid, int len) {
         const size_t cap = opts.max_cands_per_query;
         for (auto q : touched) {
             auto& list = lists[q];
             auto b = best[q];
+            b.score = detail::refine_strong(profiles[block.queries[q]], clean.data() + padding,
+                                            len, b.diag, b.score);
             Candidate cand{block.queries[q], tid, int16_t(std::min(b.score, INT16_MAX)),
                            int16_t(std::clamp(b.diag, INT16_MIN, INT16_MAX))};
             if (list.size() < cap) {
@@ -409,16 +479,16 @@ struct Scanner {
             std::fill(last.begin(), last.end(), 0);
             clock = distance_limit + 1;
         }
-        clean.resize(size_t(len) + 32);
-        std::fill_n(clean.data(), 16, AA_X);
-        std::fill_n(clean.data() + 16 + len, 16, AA_X);
-        auto target = clean.data() + 16;
+        clean.resize(size_t(len) + 2 * padding);
+        std::fill_n(clean.data(), padding, AA_X);
+        std::fill_n(clean.data() + padding + len, padding, AA_X);
+        auto target = clean.data() + padding;
         for (int i = 0; i < len; ++i) target[i] = std::min(AA_X, seq[i]);
         const uint32_t mask = last.size() - 1;
         auto* stamps = last.data();
         const auto* offsets = block.offsets.data();
         const auto* entries = block.entries.data();
-        const auto* letters = block.letters.data() + 2;
+        const auto* letters = block.letters.data() + padding;
         int valid = 0;
         for (int i = 0; i < len; ++i) {
             if (target[i] == AA_X) {
@@ -427,37 +497,34 @@ struct Scanner {
             }
             if (++valid < Span) continue;
             int j = i + 1 - Span;
-            uint32_t code = 0;
-            for (auto pos : pattern<Span>) {
-                auto aa = target[j + pos];
-                code = code * alphabet<Span> + (Span == 3 ? aa : group[aa]);
-            }
+            uint32_t code = seed_code<Span>(target + j);
             uint32_t now = clock + j;
             const auto* end = entries + offsets[code + 1];
             for (auto* hit = entries + offsets[code]; hit != end; ++hit) {
                 uint32_t entry = *hit;
                 auto& stamp = stamps[(entry - j) & mask];
                 uint32_t prev = stamp;
-                uint32_t delta = now - (prev & ~strong);
+                // A completed extension covers only this interval. A seed
+                // beyond an X-drop can start another HSP on the same diagonal.
+                if (prev & strong) {
+                    if (now <= (prev & ~strong)) continue;
+                    prev = 0;
+                }
+                uint32_t delta = now - prev;
                 if (delta > distance_limit) [[likely]] {
-                    if (!(entry & strong) && !supported<Span>(letters + entry, target + j - 14)) [[likely]] {
+                    if (!(entry & strong) && !supported<Span>(letters + entry, target + j)) [[likely]] {
                         stamp = now;
                         continue;
                     }
                 } else {
                     // Keep the earlier hit until the next independent word.
                     if (delta < Span && !(entry & strong)) continue;
-                    if (prev & strong) {
-                        stamp = now | strong;
-                        continue;
-                    }
                 }
-                stamp = now | strong;
-                extend(entry & ~strong, j, tid, len);
+                stamp = (clock + extend(entry & ~strong, j, tid, len)) | strong;
             }
         }
         clock += len + distance_limit;
-        emit(tid);
+        emit(tid, len);
     }
 };
 
@@ -502,7 +569,7 @@ struct QueryIndex::Impl {
         size_t slots = 0;
         for (uint32_t q = 0; q < profiles.size(); ++q) {
             int len = profiles[q].len;
-            if (len < Span || (Span == 5 && len >= 9)) continue;
+            if (len < Span || (Span == 5 && len >= 7)) continue;
             if (!slots || slots + len + distance_limit > limit) {
                 blocks.emplace_back();
                 slots = 0;
@@ -533,7 +600,7 @@ void QueryIndex::build(const std::vector<QueryProfile>& profiles, const Prefilte
         impl_->add_blocks<3>(profiles, opts);
     } else {
         impl_->add_blocks<5>(profiles, opts);
-        impl_->add_blocks<9>(profiles, opts);
+        impl_->add_blocks<7>(profiles, opts);
     }
 }
 
@@ -547,7 +614,7 @@ void QueryIndex::search_chunk(const TargetChunk& chunk, const std::vector<QueryP
         if (block.entries.empty()) continue;
         if (block.span == 3) search_block<3>(block, chunk, profiles.data(), opts, out);
         else if (block.span == 5) search_block<5>(block, chunk, profiles.data(), opts, out);
-        else search_block<9>(block, chunk, profiles.data(), opts, out);
+        else search_block<7>(block, chunk, profiles.data(), opts, out);
     }
 }
 
