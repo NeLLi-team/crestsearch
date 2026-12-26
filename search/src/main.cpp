@@ -137,7 +137,7 @@ void rescore_small(const std::vector<QuerySeq>& queries, const std::vector<Query
         std::vector<Hit> ignored;
         std::vector<ProfileAlign> aligns;
         score_chunk_candidates(t_profiles[i], targets[i], db, candidates[i], stats, false, true,
-                               opts.evalue_include, opts.evalue_report, ignored, aligns);
+                               opts.evalue_include, opts.evalue_include, ignored, aligns);
         remove_self_alignments(aligns, db, targets[i].name);
         std::sort(aligns.begin(), aligns.end(), alignment_order);
         if (aligns.size() > max_alignments) aligns.resize(max_alignments);
@@ -190,8 +190,10 @@ void run(const char* query_path, const char* db_path, const char* out_path, int 
     for (int iter = 0; iter < iterations; ++iter) {
         const bool last = iter + 1 == iterations;
         const bool collect = !last || can_rescore;
-        const int cap = use_msv ? (last ? 8000 : 6000) : seed_cap;
+        const int msv_cap = std::min<int>(last ? 8000 : 6000, std::max<int>(600, int(stats.n_seqs / 12)));
+        const int cap = use_msv ? msv_cap : seed_cap;
         const double e_inc = iter == 0 && stats.n_seqs <= 300'000 ? 1e-2 : opts.evalue_include;
+        const double e_rep = last ? opts.evalue_report : e_inc;
         PrefilterOptions pre{threads, iter, cap, sensitive, use_msv};
         QueryIndex index;
         index.build(profiles, pre);
@@ -206,7 +208,7 @@ void run(const char* query_path, const char* db_path, const char* out_path, int 
                 std::vector<Hit> found;
                 std::vector<ProfileAlign> traces;
                 score_chunk_candidates(profiles[q], queries[q], chunk, candidates[q], stats,
-                                       last, collect, e_inc, opts.evalue_report,
+                                       last, collect, e_inc, e_rep,
                                        found, traces);
                 if (last) {
                     std::erase_if(found, [&](const Hit& h) { return h.target_name == queries[q].name; });
