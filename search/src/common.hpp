@@ -179,14 +179,15 @@ struct PrefilterOptions {
     int iteration = 0;              // 0 = BLOSUM62, 1 = PSSM1, 2 = PSSM2
     int max_cands_per_query = 8000; // per-chunk candidate cap per query
     bool high_sensitivity = false;  // true for small/medium DBs (N_Q * N_T <= 6e8)
+    bool use_msv = false;           // true when Q_aa * T_aa <= 1.2e13: exact 32-way AVX2 MSV all-pairs scan
 };
 
 struct SearchOptions {
     int threads = 1;
     size_t chunk_bytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB FASTA streaming chunks
     int max_hits = MAX_HITS_PER_QUERY;
-    double evalue_report = 100.0;
-    double evalue_include = 1e-3;
+    double evalue_report = 1e6;
+    double evalue_include = 5e-3;
 };
 
 // ---------------- Part 1 (io_mask.cpp, prefilter.cpp, main.cpp) ----------------
