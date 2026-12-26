@@ -25,5 +25,63 @@
   "license": "MIT",
   "device": "cpu",
   "upstream": null,
-  "summary": "Streaming C++23/AVX2/OpenMP iterative profile and profile-profile protein homology search engine with tantan/SEG soft-masking, query-side neighborhood prefiltering, local-CBS striped SW, and Forward rescoring"
+  "summary": "Streaming C++23/AVX2/OpenMP iterative profile and profile-profile protein homology search engine with tantan/SEG soft-masking, query-side neighborhood prefiltering, local-CBS striped SW, and Forward rescoring",
+  "artifact_sha256": "5aebc7a4a4ffff8a9f265a8034475212ae5e63e7ae38ce7e86299ce3599e45e3",
+  "self_test": {
+    "nbb_commit": "0aea76627c79e84dc0b2b79fdaf2eb5a040cf365",
+    "checked_at": "2026-12-26T08:49:31+00:00",
+    "resource_class": "8c-32g@local, 8c-64g@local, 8c-128g@local",
+    "cpu_model": "AMD Ryzen Threadripper PRO 5975WX 32-Cores",
+    "enforced": true,
+    "artifact_sha256": "5aebc7a4a4ffff8a9f265a8034475212ae5e63e7ae38ce7e86299ce3599e45e3",
+    "data_manifests": {
+      "homology": "16842650f859928e321e3a6d6eab7b8e650cb79ce0a008db355c25f110cb4f84"
+    },
+    "quality": 52.1813764063179,
+    "configuration_exclusions": [],
+    "datasets": {
+      "scope40-v2-heldout": {
+        "status": "ok",
+        "metric_key": "auc1_family",
+        "metric": 0.6568779975373092,
+        "wall_s": 315.271,
+        "peak_gb": 3.8864784240722656
+      },
+      "mmseqs-1m-v2-1k": {
+        "status": "ok",
+        "metric_key": "auc1_family",
+        "metric": 0.5936134903797552,
+        "wall_s": 463.547,
+        "peak_gb": 2.500865936279297
+      },
+      "mmseqs-sub-v2-1k": {
+        "status": "ok",
+        "metric_key": "auc1_family",
+        "metric": 0.5451450732865806,
+        "wall_s": 1315.563,
+        "peak_gb": 2.405364990234375
+      },
+      "mmseqs-full-v2-1k": {
+        "status": "ok",
+        "metric_key": "auc1_family",
+        "metric": 0.5322473725785002,
+        "wall_s": 3647.385,
+        "peak_gb": 2.2023963928222656
+      },
+      "pfam38-twilight-multidom": {
+        "status": "ok",
+        "metric_key": "auc1_family",
+        "metric": 0.42355605277686265,
+        "wall_s": 395.414,
+        "peak_gb": 3.0875816345214844
+      },
+      "alisim-remote-evol": {
+        "status": "ok",
+        "metric_key": "auc1_family",
+        "metric": 0.954375,
+        "wall_s": 647.885,
+        "peak_gb": 3.3226318359375
+      }
+    }
+  }
 }
